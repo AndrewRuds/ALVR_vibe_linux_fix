@@ -14,6 +14,9 @@
 #include "bindings.h"
 #include "driverlog.h"
 #include "openvr_driver_wrap.h"
+#ifdef __linux__
+#include "platform/linux/EnvConfig.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -216,6 +219,10 @@ void CppInit(bool earlyHmdInitialization, Settings settings) {
     g_settings = settings;
 
     load_debug_privilege();
+
+#ifdef __linux__
+    alvr::logBuildStamp("cpp-init");
+#endif
 }
 
 void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {

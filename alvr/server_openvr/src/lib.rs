@@ -845,6 +845,25 @@ pub extern "C" fn initialize_runtime() {
             Some(filesystem_layout.crash_log()),
         );
 
+        warn!(
+            "ALVR TUNING RUST BUILD [initialize_runtime] {} driver_root={}",
+            env!("ALVR_SERVER_BUILD_STAMP"),
+            filesystem_layout.openvr_driver_root_dir.to_string_lossy()
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/alvr-tuning-build.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "=== ALVR TUNING RUST BUILD [initialize_runtime] {} driver_root={} ===",
+                env!("ALVR_SERVER_BUILD_STAMP"),
+                filesystem_layout.openvr_driver_root_dir.to_string_lossy()
+            );
+        }
+
         unsafe {
             g_sessionPath = CString::new(filesystem_layout.session().to_string_lossy().to_string())
                 .unwrap()

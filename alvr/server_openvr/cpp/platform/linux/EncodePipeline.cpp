@@ -53,7 +53,9 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
                 bool outOfMemory = what.find("allocate memory") != std::string::npos
                     || what.find("OutOfDeviceMemory") != std::string::npos
                     || what.find("Generic error in an external library") != std::string::npos;
-                Error(
+                // Warn, not Error: Error() in ALVR pops a modal dialog via show_e().
+                // Encoder creation is retried automatically, so keep it non-modal.
+                Warn(
                     "Failed to create NvEnc encoder: %s\n%s",
                     e.what(),
                     outOfMemory
@@ -88,7 +90,7 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
     bool allowFallback
         = alvr::envBool("ALVR_SW_FALLBACK", Settings_Instance()->m_swAllowFallback);
     if (!allowFallback || Settings_Instance()->m_codec != ALVR_CODEC_H264) {
-        Error(
+        Warn(
             "Hardware encoder unavailable and software fallback is %s (codec %d). "
             "Lower resolution/VRAM use; encoder setup will be retried automatically.",
             allowFallback ? "not supported for this codec" : "disabled",

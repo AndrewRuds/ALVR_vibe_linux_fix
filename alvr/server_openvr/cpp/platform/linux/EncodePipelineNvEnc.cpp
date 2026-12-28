@@ -198,14 +198,7 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
             // Each registered NVENC surface also pins a CUDA input frame buffer.
             av_opt_set_int(encoder_ctx->priv_data, "surfaces", std::max(2LL, surfaces), 0);
         }
-        Info(
-            "NvEnc settings: preset=%s multipass=%lld tune=%lld delay=%lld surfaces=%lld\n",
-            preset,
-            multiPass,
-            tune,
-            delayFrames,
-            surfaces
-        );
+        // Emitted below after avcodec_open2 succeeds.
         av_opt_set_int(encoder_ctx->priv_data, "forced-idr", 1, 0);
         // work around ffmpeg default not working for older NVIDIA cards
         av_opt_set_int(encoder_ctx->priv_data, "b_ref_mode", 0, 0);
@@ -239,6 +232,22 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
         if (err < 0) {
             throw alvr::AvException("Cannot open video encoder codec:", err);
         }
+
+        char activeLine[2048];
+        std::snprintf(
+            activeLine,
+            sizeof(activeLine),
+            "=== ALVR NVENC ACTIVE %s | preset=%s multipass=%lld tune=%lld delay=%lld surfaces=%lld | driver_lib=%s ===",
+            ALVR_SERVER_BUILD_STAMP,
+            preset,
+            multiPass,
+            tune,
+            delayFrames,
+            surfaces,
+            loadedModulePath().c_str()
+        );
+        Warn("%s", activeLine);
+        appendBuildStampFile(activeLine);
 
         hw_frame = av_frame_alloc();
     } catch (...) {

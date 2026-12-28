@@ -382,7 +382,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             // std::terminate, which takes vrserver with it. Hand recovery to the
             // compositor thread via RetryPending so the encoder is rebuilt after
             // a cooldown instead of staying dead until client reconnect.
-            Error("Encode worker: %s. Scheduling automatic encoder rebuild.\n", e.what());
+            Warn("Encode worker: %s. Scheduling automatic encoder rebuild.\n", e.what());
             std::lock_guard<std::mutex> encLock(m_encMutex);
             // The try block's lock released when the exception left it, so a
             // rebuild may have swapped the encoder in between. A moved
@@ -788,7 +788,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
             }
             m_nextEncoderRetry = std::chrono::steady_clock::time_point {};
         } catch (std::exception const& e) {
-            Error(
+            Warn(
                 "Could not set up the encoder: %s. Retrying automatically after cooldown.\n",
                 e.what()
             );
@@ -797,7 +797,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 || what.find("Cannot allocate memory") != std::string::npos
                 || what.find("allocate memory") != std::string::npos
                 || what.find("CUDA device") != std::string::npos) {
-                Error(
+                Warn(
                     "The GPU is probably out of video memory. SteamVR renders at %ux%u per eye; "
                     "lower the emulated headset resolution, the transcoding resolution or the "
                     "SteamVR render resolution.\n",

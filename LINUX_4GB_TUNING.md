@@ -1,5 +1,24 @@
 # Linux 4 GB GPU / NVENC tuning (fork additions)
 
+## Build stamp / proving which driver `.so` is loaded
+
+Driver and NVENC code log a loud `Warn` banner (yellow in dashboard Log, also written to SteamVR's driver log via `DriverLog`) with git commit, dirty flag, branch, build tag and the **actual `.so` path loaded by `vrserver`**:
+
+- `=== ALVR TUNING BUILD [cpp-init] ... | driver_lib=/path/to/driver.so | vrserver_pid=... ===` at driver init
+- `=== ALVR TUNING BUILD [encoder-init] ... ===` on each encoder creation
+- `=== ALVR NVENC ACTIVE v... commit=... | preset=... | driver_lib=... ===` after NVENC `avcodec_open2` succeeds
+- `ALVR TUNING RUST BUILD [initialize_runtime] ... driver_root=...` via Rust logging
+
+Pass a custom tag to make builds unmistakable:
+
+```bash
+ALVR_BUILD_TAG=ping42 cargo xtask build-streamer --release --keep-config
+```
+
+Every driver banner is also appended directly to **`/tmp/alvr-tuning-build.log`** from inside the driver `.so`, bypassing dashboard logs entirely — check it with `cat /tmp/alvr-tuning-build.log`.
+
+If `tag=ping42` does **not** appear in the log (or `driver_lib=` points to `/usr/lib/...` / another old install directory instead of `build/alvr_streamer_linux/...`), `vrserver` is loading a different, older `.so` — copy/install the whole streamer tree or check SteamVR's registered driver path. Search the Log tab for `ALVR TUNING` or `ALVR NVENC ACTIVE`.
+
 Changes on top of `claude/happy-einstein-9esbbg`, targeted at RTX 3050 Ti Mobile 4 GB + Intel iGPU desktop (KDE on iGPU, SteamVR/ALVR/VRChat on NVIDIA) with ALVR over USB.
 
 ## What changed in code

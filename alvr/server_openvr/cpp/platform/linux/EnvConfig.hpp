@@ -1,7 +1,17 @@
 #pragma once
 
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
+#include <string>
+
+#ifdef __linux__
+#include <dlfcn.h>
+#include <unistd.h>
+#include "alvr_server/Logger.h"
+#include "build_stamp.hpp"
+#endif
 
 namespace alvr {
 
@@ -58,5 +68,42 @@ inline bool envBool(const char* name, bool fallback) {
     }
     return fallback;
 }
+
+#ifdef __linux__
+// Absolute path of the .so file this code was loaded from (vrserver's mapping),
+// which immediately reveals if SteamVR loaded an older installed driver instead.
+inline std::string loadedModulePath() {
+    Dl_info info {};
+    if (dladdr(reinterpret_cast<const void*>(&envInt), &info) != 0 && info.dli_fname != nullptr) {
+        return std::string(info.dli_fname);
+    }
+    return "unknown";
+}
+
+inline void appendBuildStampFile(const char* line) {
+    std::ofstream file("/tmp/alvr-tuning-build.log", std::ios::out | std::ios::app);
+    if (file.good()) {
+        file << line << '\n';
+    }
+}
+
+// Uses Warn so the line reaches the ALVR dashboard Log, session log file and
+// SteamVR's own driver log (DriverLog), without opening a popup dialog. Also
+// appends to /tmp/alvr-tuning-build.log so it can be checked directly with cat.
+inline void logBuildStamp(const char* context) {
+    char line[2048];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "=== ALVR TUNING BUILD [%s] %s | driver_lib=%s | vrserver_pid=%d ===",
+        context,
+        ALVR_SERVER_BUILD_STAMP,
+        loadedModulePath().c_str(),
+        static_cast<int>(getpid())
+    );
+    Warn("%s", line);
+    appendBuildStampFile(line);
+}
+#endif
 
 }

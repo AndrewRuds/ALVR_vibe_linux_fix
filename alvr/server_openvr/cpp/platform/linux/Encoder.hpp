@@ -253,6 +253,7 @@ public:
     }
 
     void initEncoding() {
+        alvr::logBuildStamp("encoder-init");
         auto& vkCtx = ctx();
 
         VkPhysicalDeviceDrmPropertiesEXT drmProps = {};
