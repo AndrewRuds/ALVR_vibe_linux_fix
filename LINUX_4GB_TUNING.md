@@ -1,5 +1,41 @@
 # Linux 4 GB GPU / NVENC tuning (fork additions)
 
+## Intel Quick Sync (Alder Lake iGPU) encoder backend
+
+Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, SteamVR compositor and ALVR's Vulkan compose/warp/FFR renderer stay on NVIDIA. Frees roughly ~350–600 MB of NVIDIA VRAM (CUDA context + NVENC input/internal surfaces). SteamVR compositor and per-eye render cannot move to Intel because cross-vendor Vulkan imports of SteamVR's NVIDIA swap textures fail.
+
+**How it works:**
+1. After ALVR's normal Vulkan render pass on NVIDIA, a compute shader (`nv12_readback.comp`) converts the final RGBA image to **NV12** (BT.709 full-range, 1.5 B/px instead of 4 B/px) directly into a host-visible linear `VkBuffer` (in RAM, no NVIDIA VRAM for the buffer). Waits on a Vulkan fence — no CUDA context, no `cuStreamSynchronize`, no NVENC.
+2. A dedicated thread uploads host NV12 frames into VAAPI surfaces (`av_hwframe_transfer_data` -> driver `hwupload` path) and encodes `h264_vaapi` or `hevc_vaapi` with `async_depth=1` (minimum valid FFmpeg VAAPI parallelism), CBR rate control and `max_b_frames = 0`.
+3. Overload safety: only **unencoded input jobs** are dropped when queue is full — already-encoded packets are sent in order with their own `pts`, so P-frame reference chains never corrupt.
+
+### Toggle in dashboard settings (restart SteamVR after changing)
+
+- **Video → Encode on Intel iGPU (Quick Sync)** — main toggle (default `false`).
+- **Video → Encoder config → Intel Quick Sync (iGPU) encoder**:
+  - `Unencoded queue depth` (default `1`, range 1–4)
+  - `Packet wait timeout (ms)` (default `3`)
+  - `Fall back to NVENC on Intel failure` (default `true` — safe to try: if Intel VAAPI fails to init, it warns and keeps running on NVENC)
+
+Prerequisites on the RTX host: `sudo pacman -S --needed intel-media-driver libva libva-utils` and verify `vainfo --display drm --device /dev/dri/by-path/pci-0000:00:02.0-render` shows `VAEntrypointEncSlice` or `EncSliceLP` for H264/HEVC. Codec must be HEVC or H.264 (AV1 falls back to NVENC on Alder Lake-P). **No `prepare-deps` or client rebuild needed** — FFmpeg already builds `h264_vaapi`/`hevc_vaapi` alongside NVENC.
+
+### Env overrides (put in SteamVR launch options)
+
+| Env var | Values / default | Meaning |
+|---|---|---|
+| `ALVR_ENCODER_BACKEND` | `nvenc` / `vaapi-intel` (default: setting toggle) | Fast backend switch without touching session.json |
+| `ALVR_INTEL_VAAPI_DEVICE` | e.g. `/dev/dri/renderD128` (default: auto scan `/sys/class/drm/renderD*/device/vendor` for `0x8086`) | Force Intel render node |
+| `ALVR_INTEL_VAAPI_QUEUE` | `1`–`4` (default setting `1`) | Unencoded input queue cap |
+| `ALVR_INTEL_VAAPI_WAIT_MS` | `0`–`20` (default setting `3`) | Packet wait budget per frame |
+| `ALVR_INTEL_VAAPI_FALLBACK_NVENC` | `1`/`0` (default setting `1`) | Fallback to NVENC on Intel failure |
+
+### Verify and compare
+
+Run `bash scripts/vram-log.sh ~/vram_nvenc_vs_qsv.txt` for each mode and compare peak VRAM (`used`) and jitter:
+- Check `/tmp/alvr-tuning-build.log` (or dashboard Log): look for `=== INTEL QUICK SYNC ACTIVE codec=... device=... ===` (also printed as `Warn` when `avcodec_open2` succeeded). If Intel init failed, you will see `Intel Quick Sync unavailable (...)` and fallback message.
+- `Encode worker drops (last 5s)` lines now also reflect QSV behavior (`no_packet` if encode exceeds packet wait budget or queue drops happen).
+- Compare identical resolution/codec/bitrate: `ALVR_ENCODER_BACKEND=nvenc` vs `ALVR_ENCODER_BACKEND=vaapi-intel` in SteamVR launch options. To switch backends via env you still restart SteamVR between runs.
+
 ## Visible version label (`21.0.0-dev14+vibe`) and dashboard startup log
 
 `Cargo.toml` workspace version is set to `21.0.0-dev14+vibe` — **not** `21.0.0-dev15-vibe`. Reason: ALVR computes `protocol_id()` from `major` + `pre` (`21-dev14`). Changing `-dev14` to `-dev15-vibe` would change the protocol ID and break handshake with your already-built `21.0.0-dev14` headset client. Build metadata `+vibe` shows up in `ALVR_VERSION` Display (`v21.0.0-dev14+vibe`) — in the dashboard window title, About tab and `/version` HTTP endpoint — while leaving `pre = dev14` and the headset protocol ID unchanged.

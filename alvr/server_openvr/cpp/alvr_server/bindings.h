@@ -120,6 +120,10 @@ struct Settings {
     float m_sharpening;
 
     int m_codec;
+    bool m_encodeOnIntelIGpu;
+    long long m_intelVaapiQueueDepth;
+    long long m_intelVaapiEncodeWaitMs;
+    bool m_intelVaapiFallbackNvenc;
     int m_h264Profile;
     bool m_use10bitEncoder;
     double m_encodingGamma;
@@ -201,6 +205,8 @@ extern "C" const unsigned char* RGBTOYUV420_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int RGBTOYUV420_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* COMPOSE_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int COMPOSE_SHADER_COMP_SPV_LEN;
+extern "C" const unsigned char* NV12_READBACK_SHADER_COMP_SPV_PTR;
+extern "C" unsigned int NV12_READBACK_SHADER_COMP_SPV_LEN;
 
 extern "C" const char* g_sessionPath;
 extern "C" const char* g_driverRootDir;

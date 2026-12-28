@@ -1,0 +1,783 @@
+#include "EncodePipelineIntelVAAPI.h"
+
+#include <ALVR-common/packet_types.h>
+#include "EnvConfig.hpp"
+#include "alvr_server/Logger.h"
+#include "alvr_server/bindings.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/opt.h>
+}
+
+namespace {
+
+std::string pickIntelNode() {
+    const char* envNode = std::getenv("ALVR_INTEL_VAAPI_DEVICE");
+    if (envNode != nullptr && *envNode != '\0') {
+        return std::string(envNode);
+    }
+    for (int n = 128; n < 256; ++n) {
+        std::ifstream vendorFile("/sys/class/drm/renderD" + std::to_string(n) + "/device/vendor");
+        if (!vendorFile.good()) {
+            continue;
+        }
+        std::string vendor;
+        vendorFile >> vendor;
+        if (vendor == "0x8086") {
+            return "/dev/dri/renderD" + std::to_string(n);
+        }
+    }
+    throw std::runtime_error(
+        "No Intel DRM render node found (PCI vendor 0x8086). Set ALVR_INTEL_VAAPI_DEVICE explicitly."
+    );
+}
+
+uint32_t findHostMemoryType(alvr::VkContext const& ctx, uint32_t typeBits) {
+    auto props = ctx.physDev.getMemoryProperties();
+    vk::MemoryPropertyFlags wanted
+        = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if (!(typeBits & (1u << i))) {
+            continue;
+        }
+        auto flags = props.memoryTypes[i].propertyFlags;
+        if ((flags & wanted) == wanted && (flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+            return i;
+        }
+    }
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if (!(typeBits & (1u << i))) {
+            continue;
+        }
+        if ((props.memoryTypes[i].propertyFlags & wanted) == wanted) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+int h264ProfileOf(int alvrProfile) {
+    switch (alvrProfile) {
+    case 1:
+        return AV_PROFILE_H264_MAIN;
+    case 2:
+        return AV_PROFILE_H264_BASELINE;
+    default:
+        return AV_PROFILE_H264_HIGH;
+    }
+}
+
+} // namespace
+
+alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
+    VkContext& nvidiaCtx, const render::Output& output, uint32_t width, uint32_t height
+)
+    : m_vkCtx(nvidiaCtx)
+    , m_inputImage(output.image.image)
+    , m_width(width)
+    , m_height(height) {
+    auto const* settings = Settings_Instance();
+
+    m_codecId = settings->m_codec;
+    if (m_codecId != ALVR_CODEC_H264 && m_codecId != ALVR_CODEC_HEVC) {
+        throw std::runtime_error(
+            "Intel Quick Sync backend supports H.264 and HEVC only (use NVENC for AV1)"
+        );
+    }
+    if (m_width == 0 || m_height == 0 || (m_height % 2) != 0) {
+        throw std::runtime_error("Intel Quick Sync NV12 needs a non-zero even height and width");
+    }
+
+    m_entropyCoding = settings->m_entropyCoding;
+    m_h264Profile = h264ProfileOf(settings->m_h264Profile);
+    m_refreshRate = settings->m_refreshRate > 0 ? settings->m_refreshRate : 90;
+    m_queueDepth = static_cast<uint32_t>(
+        std::clamp(envInt("ALVR_INTEL_VAAPI_QUEUE", settings->m_intelVaapiQueueDepth), 1LL, 4LL)
+    );
+    m_encodeWaitMs = static_cast<uint32_t>(
+        std::max(0LL, envInt("ALVR_INTEL_VAAPI_WAIT_MS", settings->m_intelVaapiEncodeWaitMs))
+    );
+
+    auto params = GetDynamicEncoderParams();
+    int64_t initialBitrate
+        = (params.updated && params.bitrate_bps > 0) ? int64_t(params.bitrate_bps) : int64_t(100'000'000);
+    m_requestedBitrate.store(initialBitrate);
+    m_requestedFramerateMilli.store(uint64_t(m_refreshRate) * 1000);
+    m_bitrateDirty.store(false);
+
+    try {
+        initVulkan(output);
+    } catch (...) {
+        destroyVulkan();
+        throw;
+    }
+
+    m_thread = std::thread(&EncodePipelineIntelVAAPI::threadMain, this);
+    m_threadStarted = true;
+
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_cv.wait(lock, [this] { return m_initState != 0; });
+    if (m_initState != 1) {
+        std::string err = m_initError;
+        lock.unlock();
+        try {
+            m_thread.join();
+        } catch (...) {
+        }
+        m_threadStarted = false;
+        destroyVulkan();
+        throw std::runtime_error("Intel VAAPI init failed: " + err);
+    }
+}
+
+alvr::EncodePipelineIntelVAAPI::~EncodePipelineIntelVAAPI() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_exit = true;
+        m_cv.notify_all();
+    }
+    if (m_threadStarted && m_thread.joinable()) {
+        m_thread.join();
+    }
+    destroyVulkan();
+}
+
+void alvr::EncodePipelineIntelVAAPI::initVulkan(const render::Output& output) {
+    m_strideBytes = ((m_width + 3u) & ~3u);
+    m_uvOffsetBytes = m_strideBytes * m_height;
+    m_slotBytes = m_uvOffsetBytes + (m_strideBytes * m_height) / 2u;
+
+    auto const& dev = m_vkCtx.dev;
+
+    vk::SamplerCreateInfo samplerCI {
+        .magFilter = vk::Filter::eNearest,
+        .minFilter = vk::Filter::eNearest,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+    };
+    m_sampler = dev.createSampler(samplerCI);
+
+    vk::ImageViewCreateInfo viewCI {
+        .image = m_inputImage,
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format(output.imageCI.format),
+        .subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 },
+    };
+    m_inputView = dev.createImageView(viewCI);
+
+    vk::DescriptorSetLayoutBinding bindings[2] = {
+        {
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+        {
+            .binding = 1,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+    };
+    vk::DescriptorSetLayoutCreateInfo descLayoutCI {
+        .bindingCount = 2,
+        .pBindings = bindings,
+    };
+    m_descLayout = dev.createDescriptorSetLayout(descLayoutCI);
+
+    vk::PushConstantRange pushRange {
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = sizeof(PushConstants),
+    };
+    vk::PipelineLayoutCreateInfo pipeLayoutCI {
+        .setLayoutCount = 1,
+        .pSetLayouts = &m_descLayout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushRange,
+    };
+    m_pipeLayout = dev.createPipelineLayout(pipeLayoutCI);
+
+    vk::ShaderModuleCreateInfo shaderCI {
+        .codeSize = NV12_READBACK_SHADER_COMP_SPV_LEN,
+        .pCode = reinterpret_cast<uint32_t const*>(NV12_READBACK_SHADER_COMP_SPV_PTR),
+    };
+    m_shader = dev.createShaderModule(shaderCI);
+
+    vk::ComputePipelineCreateInfo pipeCI {
+        .stage = {
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = m_shader,
+            .pName = "main",
+        },
+        .layout = m_pipeLayout,
+    };
+    auto [pipeRes, createdPipe] = dev.createComputePipelines({}, pipeCI);
+    if (pipeRes != vk::Result::eSuccess) {
+        throw std::runtime_error("failed to create NV12 readback compute pipeline");
+    }
+    m_nv12Pipe = createdPipe[0];
+
+    vk::CommandPoolCreateInfo poolCI {
+        .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+        .queueFamilyIndex = m_vkCtx.meta.queueFamily,
+    };
+    m_cmdPool = dev.createCommandPool(poolCI);
+
+    vk::CommandBufferAllocateInfo cmdAllocCI {
+        .commandPool = m_cmdPool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1,
+    };
+    auto cmdBufs = dev.allocateCommandBuffers(cmdAllocCI);
+    m_cmdBuf = cmdBufs[0];
+
+    vk::FenceCreateInfo fenceCI {};
+    m_fence = dev.createFence(fenceCI);
+
+    uint32_t const slotCount = std::clamp<uint32_t>(m_queueDepth + 2u, 3u, 6u);
+    m_slots.resize(slotCount);
+    m_freeSlots.clear();
+
+    vk::DescriptorPoolSize poolSizes[2] = {
+        { vk::DescriptorType::eCombinedImageSampler, slotCount },
+        { vk::DescriptorType::eStorageBuffer, slotCount },
+    };
+    vk::DescriptorPoolCreateInfo descPoolCI {
+        .maxSets = slotCount,
+        .poolSizeCount = 2,
+        .pPoolSizes = poolSizes,
+    };
+    m_descPool = dev.createDescriptorPool(descPoolCI);
+
+    std::vector<vk::DescriptorSetLayout> layouts(slotCount, m_descLayout);
+    vk::DescriptorSetAllocateInfo descSetAllocCI {
+        .descriptorPool = m_descPool,
+        .descriptorSetCount = slotCount,
+        .pSetLayouts = layouts.data(),
+    };
+    m_descSets = dev.allocateDescriptorSets(descSetAllocCI);
+
+    for (uint32_t i = 0; i < slotCount; ++i) {
+        auto& slot = m_slots[i];
+        slot.size = m_slotBytes;
+        vk::BufferCreateInfo bufCI {
+            .size = m_slotBytes,
+            .usage = vk::BufferUsageFlagBits::eStorageBuffer,
+            .sharingMode = vk::SharingMode::eExclusive,
+        };
+        slot.buffer = dev.createBuffer(bufCI);
+        auto reqs = dev.getBufferMemoryRequirements(slot.buffer);
+        uint32_t memType = findHostMemoryType(m_vkCtx, reqs.memoryTypeBits);
+        if (memType == UINT32_MAX) {
+            throw std::runtime_error("No host-visible memory type for NV12 readback buffer");
+        }
+        vk::MemoryAllocateInfo memCI {
+            .allocationSize = reqs.size,
+            .memoryTypeIndex = memType,
+        };
+        slot.memory = dev.allocateMemory(memCI);
+        dev.bindBufferMemory(slot.buffer, slot.memory, 0);
+        slot.mapped = dev.mapMemory(slot.memory, 0, VK_WHOLE_SIZE);
+
+        slot.hostFrame = av_frame_alloc();
+        if (!slot.hostFrame) {
+            throw std::runtime_error("av_frame_alloc failed for host NV12 slot");
+        }
+        slot.hostFrame->format = AV_PIX_FMT_NV12;
+        slot.hostFrame->width = int(m_width);
+        slot.hostFrame->height = int(m_height);
+        slot.hostFrame->data[0] = static_cast<uint8_t*>(slot.mapped);
+        slot.hostFrame->linesize[0] = int(m_strideBytes);
+        slot.hostFrame->data[1] = static_cast<uint8_t*>(slot.mapped) + m_uvOffsetBytes;
+        slot.hostFrame->linesize[1] = int(m_strideBytes);
+
+        vk::DescriptorImageInfo imgInfo {
+            .sampler = m_sampler,
+            .imageView = m_inputView,
+            .imageLayout = vk::ImageLayout::eGeneral,
+        };
+        vk::DescriptorBufferInfo bufInfo {
+            .buffer = slot.buffer,
+            .offset = 0,
+            .range = m_slotBytes,
+        };
+        vk::WriteDescriptorSet writes[2] = {
+            {
+                .dstSet = m_descSets[i],
+                .dstBinding = 0,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .pImageInfo = &imgInfo,
+            },
+            {
+                .dstSet = m_descSets[i],
+                .dstBinding = 1,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &bufInfo,
+            },
+        };
+        dev.updateDescriptorSets(2, writes, 0, nullptr);
+        m_freeSlots.push_back(int(i));
+    }
+}
+
+void alvr::EncodePipelineIntelVAAPI::destroyVulkan() {
+    auto const& dev = m_vkCtx.dev;
+    for (auto& slot : m_slots) {
+        if (slot.hostFrame) {
+            av_frame_free(&slot.hostFrame);
+        }
+        if (slot.mapped) {
+            dev.unmapMemory(slot.memory);
+            slot.mapped = nullptr;
+        }
+        if (slot.buffer) {
+            dev.destroyBuffer(slot.buffer);
+            slot.buffer = nullptr;
+        }
+        if (slot.memory) {
+            dev.freeMemory(slot.memory);
+            slot.memory = nullptr;
+        }
+    }
+    m_slots.clear();
+
+    if (m_descPool) {
+        dev.destroyDescriptorPool(m_descPool);
+        m_descPool = nullptr;
+    }
+    if (m_nv12Pipe) {
+        dev.destroyPipeline(m_nv12Pipe);
+        m_nv12Pipe = nullptr;
+    }
+    if (m_pipeLayout) {
+        dev.destroyPipelineLayout(m_pipeLayout);
+        m_pipeLayout = nullptr;
+    }
+    if (m_descLayout) {
+        dev.destroyDescriptorSetLayout(m_descLayout);
+        m_descLayout = nullptr;
+    }
+    if (m_shader) {
+        dev.destroyShaderModule(m_shader);
+        m_shader = nullptr;
+    }
+    if (m_inputView) {
+        dev.destroyImageView(m_inputView);
+        m_inputView = nullptr;
+    }
+    if (m_sampler) {
+        dev.destroySampler(m_sampler);
+        m_sampler = nullptr;
+    }
+    if (m_fence) {
+        dev.destroyFence(m_fence);
+        m_fence = nullptr;
+    }
+    if (m_cmdPool) {
+        dev.destroyCommandPool(m_cmdPool);
+        m_cmdPool = nullptr;
+    }
+}
+
+void alvr::EncodePipelineIntelVAAPI::runNv12Pass(size_t slotIdx) {
+    PushConstants pc {
+        .width = m_width,
+        .height = m_height,
+        .strideWords = m_strideBytes / 4u,
+        .yWords = (m_strideBytes / 4u) * m_height,
+    };
+
+    vk::CommandBufferBeginInfo beginInfo {
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+    };
+    m_cmdBuf.reset();
+    m_cmdBuf.begin(beginInfo);
+
+    vk::ImageMemoryBarrier imgBarrier {
+        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = m_inputImage,
+        .subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 },
+    };
+    m_cmdBuf.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eComputeShader,
+        vk::DependencyFlags {},
+        0,
+        nullptr,
+        0,
+        nullptr,
+        1,
+        &imgBarrier
+    );
+
+    m_cmdBuf.bindPipeline(vk::PipelineBindPoint::eCompute, m_nv12Pipe);
+    m_cmdBuf.pushConstants(m_pipeLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+    m_cmdBuf.bindDescriptorSets(
+        vk::PipelineBindPoint::eCompute, m_pipeLayout, 0, m_descSets.at(slotIdx), {}
+    );
+
+    uint32_t groupsX = (m_strideBytes / 4u + 7u) / 8u;
+    uint32_t groupsY = (m_height / 2u + 7u) / 8u;
+    m_cmdBuf.dispatch(groupsX, groupsY, 1);
+
+    vk::BufferMemoryBarrier bufBarrier {
+        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits::eHostRead,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = m_slots[slotIdx].buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    };
+    m_cmdBuf.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eHost,
+        vk::DependencyFlags {},
+        0,
+        nullptr,
+        1,
+        &bufBarrier,
+        0,
+        nullptr
+    );
+    m_cmdBuf.end();
+
+    vk::SubmitInfo submitInfo {
+        .commandBufferCount = 1,
+        .pCommandBuffers = &m_cmdBuf,
+    };
+    m_vkCtx.useQueue([&](vk::Queue& q) { q.submit(submitInfo, m_fence); });
+    auto waitRes = m_vkCtx.dev.waitForFences(m_fence, true, UINT64_MAX);
+    m_vkCtx.dev.resetFences(m_fence);
+    if (waitRes != vk::Result::eSuccess) {
+        throw std::runtime_error("NV12 readback fence wait failed");
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+void alvr::EncodePipelineIntelVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) {
+    int slotIdx = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_exit || m_freeSlots.empty()) {
+            m_lastPushDropped = true;
+            m_backpressureDrops++;
+            return;
+        }
+        slotIdx = m_freeSlots.back();
+        m_freeSlots.pop_back();
+    }
+
+    try {
+        runNv12Pass(size_t(slotIdx));
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_freeSlots.push_back(slotIdx);
+        m_lastPushDropped = true;
+        throw;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_jobs.push_back(Job { slotIdx, targetTimestampNs, idr });
+        while (m_jobs.size() > m_queueDepth) {
+            // Drop the oldest UNENCODED job. Never drop already-encoded packets,
+            // since dropping a P-frame corrupts the reference chain until IDR.
+            m_freeSlots.push_back(m_jobs.front().slot);
+            m_jobs.pop_front();
+            m_queueDrops++;
+        }
+        m_lastPushDropped = false;
+        m_cv.notify_all();
+    }
+}
+
+bool alvr::EncodePipelineIntelVAAPI::GetEncoded(FramePacket& packet) {
+    uint32_t waitMs = m_lastPushDropped ? 0u : m_encodeWaitMs;
+    std::unique_lock<std::mutex> lock(m_mutex);
+
+    if (waitMs > 0) {
+        m_cv.wait_for(lock, std::chrono::milliseconds(waitMs), [this] {
+            return !m_outPackets.empty() || m_exit;
+        });
+    }
+    if (m_outPackets.empty()) {
+        if (m_exit) {
+            throw std::runtime_error("Intel VAAPI encoder thread exited");
+        }
+        return false;
+    }
+
+    auto out = std::move(m_outPackets.front());
+    m_outPackets.pop_front();
+    m_currentData = std::move(out.bytes);
+
+    packet.data = m_currentData.data();
+    packet.size = int(m_currentData.size());
+    packet.pts = out.pts;
+    packet.isIDR = out.idr;
+    m_cv.notify_all();
+    return true;
+}
+
+void alvr::EncodePipelineIntelVAAPI::SetParams(FfiDynamicEncoderParams params) {
+    if (!params.updated || params.bitrate_bps <= 0) {
+        return;
+    }
+    m_requestedBitrate.store(int64_t(params.bitrate_bps));
+    float fr = params.framerate > 0 ? params.framerate : float(m_refreshRate);
+    m_requestedFramerateMilli.store(uint64_t(fr * 1000));
+    m_bitrateDirty.store(true);
+}
+
+std::string alvr::EncodePipelineIntelVAAPI::findIntelRenderNode() const {
+    return pickIntelNode();
+}
+
+void alvr::EncodePipelineIntelVAAPI::threadMain() {
+    try {
+        initVa();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_initState = 1;
+            m_cv.notify_all();
+        }
+        uint64_t vaErrors = 0;
+        uint64_t lastErrReportCount = 0;
+        auto lastErrLog = std::chrono::steady_clock::now();
+
+        while (true) {
+            Job job { -1, 0, false };
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [this] { return m_exit || !m_jobs.empty(); });
+                if (m_exit) {
+                    break;
+                }
+                job = m_jobs.front();
+                m_jobs.pop_front();
+            }
+
+            if (m_bitrateDirty.exchange(false)) {
+                int64_t br = m_requestedBitrate.load();
+                float frMilli = float(m_requestedFramerateMilli.load());
+                float fr = frMilli > 0 ? frMilli / 1000.f : float(m_refreshRate);
+                m_vaCtx->bit_rate = br;
+                m_vaCtx->framerate = AVRational { int(fr * 1000), 1000 };
+                m_vaCtx->rc_buffer_size = int64_t(double(br) / double(fr));
+                m_vaCtx->rc_max_rate = br;
+            }
+
+            bool slotReleased = false;
+            av_frame_unref(m_vaFrame);
+            int err = av_hwframe_get_buffer(m_vaCtx->hw_frames_ctx, m_vaFrame, 0);
+            if (err >= 0) {
+                err = av_hwframe_transfer_data(m_vaFrame, m_slots[size_t(job.slot)].hostFrame, 0);
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_freeSlots.push_back(job.slot);
+                slotReleased = true;
+                m_cv.notify_all();
+            }
+
+            if (err < 0) {
+                vaErrors++;
+            } else {
+                m_vaFrame->pts = int64_t(job.pts);
+                m_vaFrame->pict_type = job.idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+                if (job.idr) {
+                    m_vaFrame->flags |= AV_FRAME_FLAG_KEY;
+                } else {
+                    m_vaFrame->flags &= ~AV_FRAME_FLAG_KEY;
+                }
+
+                err = avcodec_send_frame(m_vaCtx, m_vaFrame);
+                if (err >= 0 || err == AVERROR(EAGAIN)) {
+                    while (true) {
+                        AVPacket* pkt = av_packet_alloc();
+                        if (!pkt) {
+                            vaErrors++;
+                            break;
+                        }
+                        int r = avcodec_receive_packet(m_vaCtx, pkt);
+                        if (r < 0) {
+                            av_packet_free(&pkt);
+                            break;
+                        }
+                        OutPacket out;
+                        out.bytes.assign(pkt->data, pkt->data + pkt->size);
+                        out.pts = pkt->pts > 0 ? uint64_t(pkt->pts) : job.pts;
+                        out.idr = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                        av_packet_free(&pkt);
+                        if (!out.bytes.empty()) {
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            m_outPackets.push_back(std::move(out));
+                            m_cv.notify_all();
+                        }
+                    }
+                } else {
+                    vaErrors++;
+                }
+            }
+
+            if (!slotReleased) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_freeSlots.push_back(job.slot);
+                m_cv.notify_all();
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (vaErrors != lastErrReportCount && now - lastErrLog >= std::chrono::seconds(5)) {
+                Warn(
+                    "Intel VAAPI: %llu frame upload/encode errors in window\n",
+                    (unsigned long long)(vaErrors - lastErrReportCount)
+                );
+                lastErrReportCount = vaErrors;
+                lastErrLog = now;
+            }
+        }
+    } catch (std::exception const& e) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_initError = e.what();
+            m_initState = 2;
+            m_exit = true;
+            m_cv.notify_all();
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_initError = "unknown exception";
+        m_initState = 2;
+        m_exit = true;
+        m_cv.notify_all();
+    }
+
+    cleanupVa();
+}
+
+void alvr::EncodePipelineIntelVAAPI::initVa() {
+    m_intelDevicePath = findIntelRenderNode();
+    int err = av_hwdevice_ctx_create(
+        &m_vaDevice, AV_HWDEVICE_TYPE_VAAPI, m_intelDevicePath.c_str(), nullptr, 0
+    );
+    if (err < 0) {
+        throw std::runtime_error("Failed to open Intel VAAPI device " + m_intelDevicePath);
+    }
+
+    m_vaFramesPool = av_hwframe_ctx_alloc(m_vaDevice);
+    if (!m_vaFramesPool) {
+        throw std::runtime_error("av_hwframe_ctx_alloc VAAPI failed");
+    }
+    auto* fctx = reinterpret_cast<AVHWFramesContext*>(m_vaFramesPool->data);
+    fctx->format = AV_PIX_FMT_VAAPI;
+    fctx->sw_format = AV_PIX_FMT_NV12;
+    fctx->width = int(m_width);
+    fctx->height = int(m_height);
+    fctx->initial_pool_size = 4;
+    err = av_hwframe_ctx_init(m_vaFramesPool);
+    if (err < 0) {
+        throw std::runtime_error("av_hwframe_ctx_init VAAPI failed");
+    }
+
+    const char* encoderName = m_codecId == ALVR_CODEC_HEVC ? "hevc_vaapi" : "h264_vaapi";
+    const AVCodec* codec = avcodec_find_encoder_by_name(encoderName);
+    if (!codec) {
+        throw std::runtime_error(std::string("Encoder not built in FFmpeg: ") + encoderName);
+    }
+    m_vaCtx = avcodec_alloc_context3(codec);
+    if (!m_vaCtx) {
+        throw std::runtime_error("avcodec_alloc_context3 VAAPI failed");
+    }
+
+    m_vaCtx->width = int(m_width);
+    m_vaCtx->height = int(m_height);
+    m_vaCtx->pix_fmt = AV_PIX_FMT_VAAPI;
+    m_vaCtx->sw_pix_fmt = AV_PIX_FMT_NV12;
+    m_vaCtx->hw_frames_ctx = av_buffer_ref(m_vaFramesPool);
+    m_vaCtx->time_base = AVRational { 1, 1000000000 };
+    m_vaCtx->framerate = AVRational { m_refreshRate, 1 };
+    m_vaCtx->max_b_frames = 0;
+    m_vaCtx->gop_size = INT32_MAX / 2;
+    m_vaCtx->color_range = AVCOL_RANGE_JPEG;
+    m_vaCtx->colorspace = AVCOL_SPC_BT709;
+    m_vaCtx->color_primaries = AVCOL_PRI_BT709;
+    m_vaCtx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    m_vaCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+
+    if (m_codecId == ALVR_CODEC_H264) {
+        m_vaCtx->profile = m_h264Profile;
+        av_opt_set(m_vaCtx->priv_data, "coder", m_entropyCoding == ALVR_CAVLC ? "vlc" : "ac", 0);
+    } else {
+        m_vaCtx->profile = AV_PROFILE_HEVC_MAIN;
+    }
+
+    av_opt_set(m_vaCtx->priv_data, "rc_mode", "CBR", 0);
+    av_opt_set_int(m_vaCtx->priv_data, "async_depth", 1, 0);
+
+    int64_t br = m_requestedBitrate.load();
+    float fr = float(m_requestedFramerateMilli.load()) / 1000.f;
+    if (fr <= 0) {
+        fr = float(m_refreshRate);
+    }
+    m_vaCtx->bit_rate = br;
+    m_vaCtx->rc_max_rate = br;
+    m_vaCtx->rc_buffer_size = int64_t(double(br) / double(fr));
+
+    err = avcodec_open2(m_vaCtx, codec, nullptr);
+    if (err < 0) {
+        throw alvr::AvException("Intel VAAPI avcodec_open2 failed:", err);
+    }
+
+    m_vaFrame = av_frame_alloc();
+    if (!m_vaFrame) {
+        throw std::runtime_error("av_frame_alloc VAAPI failed");
+    }
+
+    char line[1024];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "=== INTEL QUICK SYNC ACTIVE codec=%s %ux%u device=%s ===",
+        m_codecId == ALVR_CODEC_HEVC ? "HEVC" : "H264",
+        m_width,
+        m_height,
+        m_intelDevicePath.c_str()
+    );
+    Warn("%s", line);
+    alvr::appendBuildStampFile(line);
+}
+
+void alvr::EncodePipelineIntelVAAPI::cleanupVa() {
+    if (m_vaFrame) {
+        av_frame_free(&m_vaFrame);
+    }
+    if (m_vaCtx) {
+        avcodec_free_context(&m_vaCtx);
+    }
+    if (m_vaFramesPool) {
+        av_buffer_unref(&m_vaFramesPool);
+    }
+    if (m_vaDevice) {
+        av_buffer_unref(&m_vaDevice);
+    }
+}

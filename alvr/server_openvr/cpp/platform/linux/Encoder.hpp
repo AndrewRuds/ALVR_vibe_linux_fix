@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
 
+#include <ALVR-common/packet_types.h>
 #include "EncodePipeline.h"
+#include "EncodePipelineIntelVAAPI.h"
 #include "EnvConfig.hpp"
 #include "Renderer.hpp"
 
@@ -292,17 +295,59 @@ public:
         // av_log_set_level(AV_LOG_DEBUG);
 
         auto out = renderer.get().getOutput();
+        auto const* settings = Settings_Instance();
 
-        // TODO: Fix Nvidia
+        // Intel Quick Sync toggle: ALVR renders on NVIDIA, converts to NV12 in
+        // host RAM and encodes on Intel VAAPI (frees CUDA context + NVENC VRAM).
+        bool wantIntel = settings->m_encodeOnIntelIGpu;
+        if (const char* be = std::getenv("ALVR_ENCODER_BACKEND"); be != nullptr) {
+            std::string s(be);
+            if (s == "vaapi-intel" || s == "intel" || s == "qsv") {
+                wantIntel = true;
+            } else if (s == "nvenc" || s == "off") {
+                wantIntel = false;
+            }
+        }
+        bool fallbackNvenc
+            = alvr::envBool("ALVR_INTEL_VAAPI_FALLBACK_NVENC", settings->m_intelVaapiFallbackNvenc);
 
-        frame = std::make_unique<VkFrame>(
-            vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
-        );
+        frame.reset();
+        encoder.reset();
 
-        encoder
-            = EncodePipeline::Create(vkCtx, devicePath, *frame, outExtent.width, outExtent.height);
+        if (wantIntel && !settings->m_forceSwEncoding && vkCtx.meta.vendor == Vendor::Nvidia) {
+            if (settings->m_codec == ALVR_CODEC_AV1) {
+                Warn("Intel Quick Sync has no AV1 hardware encoder on Alder Lake; using NVENC for AV1.");
+            } else {
+                try {
+                    auto qsv = std::make_unique<alvr::EncodePipelineIntelVAAPI>(
+                        vkCtx, out, outExtent.width, outExtent.height
+                    );
+                    Info("Using Intel Quick Sync (VAAPI) encoder on %s\n", qsv->devicePath().c_str());
+                    encoder = std::move(qsv);
+                } catch (std::exception const& e) {
+                    Warn(
+                        "Intel Quick Sync unavailable (%s).%s\n",
+                        e.what(),
+                        fallbackNvenc ? " Falling back to NVENC." : " Will retry Intel backend."
+                    );
+                    encoder.reset();
+                    frame.reset();
+                    if (!fallbackNvenc) {
+                        throw;
+                    }
+                }
+            }
+        }
+
         if (!encoder) {
-            throw std::runtime_error("no usable encoder for the current settings");
+            frame = std::make_unique<VkFrame>(
+                vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
+            );
+            encoder
+                = EncodePipeline::Create(vkCtx, devicePath, *frame, outExtent.width, outExtent.height);
+            if (!encoder) {
+                throw std::runtime_error("no usable encoder for the current settings");
+            }
         }
         encoderMissingLogged = false;
 

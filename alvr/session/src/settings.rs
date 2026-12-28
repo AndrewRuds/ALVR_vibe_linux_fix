@@ -208,6 +208,30 @@ pub struct LinuxEncoderConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
+pub struct IntelQuickSyncConfig {
+    #[schema(strings(
+        display_name = "Unencoded queue depth",
+        help = "Maximum unencoded frames queued for Intel VAAPI before dropping the oldest queued input (never drops encoded P-frames). Env ALVR_INTEL_VAAPI_QUEUE overrides."
+    ))]
+    #[schema(gui(slider(min = 1, max = 4, step = 1)))]
+    pub queue_depth: u64,
+
+    #[schema(strings(
+        display_name = "Packet wait timeout (ms)",
+        help = "Max time per frame to wait for a finished VAAPI packet before sending none that tick. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 20, step = 1)))]
+    pub encode_wait_ms: u64,
+
+    #[schema(strings(
+        display_name = "Fall back to NVENC on Intel failure",
+        help = "If Intel Quick Sync fails to initialize (missing intel-media-driver, unsupported profile, etc.), automatically use NVENC instead. Env ALVR_INTEL_VAAPI_FALLBACK_NVENC=0|1 overrides."
+    ))]
+    pub fallback_to_nvenc: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
 pub struct AmfConfig {
     #[schema(
         strings(
@@ -362,6 +386,11 @@ CABAC produces better compression but it's significantly slower and may lead to 
     #[schema(strings(display_name = "Linux encoder tuning"))]
     #[schema(flag = "steamvr-restart")]
     pub linux: LinuxEncoderConfig,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(display_name = "Intel Quick Sync (iGPU) encoder"))]
+    #[schema(flag = "steamvr-restart")]
+    pub intel_qsv: IntelQuickSyncConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -752,6 +781,14 @@ pub struct VideoConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub preferred_codec: CodecType,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Encode on Intel iGPU (Quick Sync)",
+        help = "Linux only. Render/compose on NVIDIA, convert to NV12 in RAM and encode on Intel Quick Sync (VAAPI) to free NVIDIA VRAM. H.264/HEVC only; falls back to NVENC automatically on failure (unless fallback disabled). Env ALVR_ENCODER_BACKEND=vaapi-intel|nvenc overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub encode_on_igpu: bool,
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
@@ -1826,6 +1863,7 @@ pub fn session_settings_default() -> SettingsDefault {
             preferred_codec: CodecTypeDefault {
                 variant: CodecTypeDefaultVariant::H264,
             },
+            encode_on_igpu: false,
             encoder_config: EncoderConfigDefault {
                 gui_collapsed: true,
                 rate_control_mode: RateControlModeDefault {
@@ -1892,6 +1930,12 @@ pub fn session_settings_default() -> SettingsDefault {
                     retry_interval_ms: 1500,
                     bitrate_reconfig_interval_ms: 2000,
                     bitrate_reconfig_min_change_pct: 10,
+                },
+                intel_qsv: IntelQuickSyncConfigDefault {
+                    gui_collapsed: true,
+                    queue_depth: 1,
+                    encode_wait_ms: 3,
+                    fallback_to_nvenc: true,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

@@ -1,0 +1,71 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout (binding = 0) uniform sampler2D in_img;
+layout (binding = 1) buffer OutBuf { uint data[]; } outBuf;
+
+layout (push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint strideWords; // uint32 words per Y row (also per UV row)
+    uint yWords;      // strideWords * height: uint index where UV plane begins
+} pc;
+
+float lumaByte(vec3 c)
+{
+    return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) * 255.0;
+}
+
+uint byteAt(float v)
+{
+    return uint(clamp(v, 0.0, 255.0) + 0.5);
+}
+
+vec3 samplePx(int px, int py)
+{
+    px = clamp(px, 0, int(pc.width) - 1);
+    py = clamp(py, 0, int(pc.height) - 1);
+    return textureLod(in_img, vec2((float(px) + 0.5) / float(pc.width), (float(py) + 0.5) / float(pc.height)), 0.0).rgb;
+}
+
+uint packYRow(int x0, int py)
+{
+    return byteAt(lumaByte(samplePx(x0, py)))
+        | (byteAt(lumaByte(samplePx(x0 + 1, py))) << 8)
+        | (byteAt(lumaByte(samplePx(x0 + 2, py))) << 16)
+        | (byteAt(lumaByte(samplePx(x0 + 3, py))) << 24);
+}
+
+void pairUV(int x0, int y0, out uint uB, out uint vB)
+{
+    vec3 c = (samplePx(x0, y0) + samplePx(x0 + 1, y0)
+            + samplePx(x0, y0 + 1) + samplePx(x0 + 1, y0 + 1)) * 0.25;
+    // BT.709 full-range U/V bytes from RGB in [0, 1].
+    uB = byteAt(128.0 + (-29.223 * c.r - 98.277 * c.g + 127.5 * c.b));
+    vB = byteAt(128.0 + (127.5 * c.r - 115.833 * c.g - 11.679 * c.b));
+}
+
+void main()
+{
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint stridePixels = pc.strideWords * 4u;
+    if (gx * 4u >= stridePixels || gy * 2u >= pc.height) {
+        return;
+    }
+
+    uint r0 = gy * 2u;
+    uint r1 = r0 + 1u;
+    uint x0 = gx * 4u;
+
+    outBuf.data[uint(r0) * pc.strideWords + gx] = packYRow(int(x0), int(r0));
+    if (r1 < pc.height) {
+        outBuf.data[r1 * pc.strideWords + gx] = packYRow(int(x0), int(r1));
+    }
+
+    uint u0, v0, u1, v1;
+    pairUV(int(x0), int(r0), u0, v0);
+    pairUV(int(x0 + 2u), int(r0), u1, v1);
+    uint uvPacked = u0 | (v0 << 8) | (u1 << 16) | (v1 << 24);
+    outBuf.data[pc.yWords + uint(r0 / 2u) * pc.strideWords + gx] = uvPacked;
+}

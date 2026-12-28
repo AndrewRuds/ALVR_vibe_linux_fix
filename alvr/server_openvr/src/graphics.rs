@@ -14,6 +14,8 @@ static RGBTOYUV420_SHADER_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/rgbtoyuv420.comp.spv");
 static COMPOSE_SHADER_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/compose.comp.spv");
+static NV12_READBACK_SHADER_COMP_SPV: &[u8] =
+    include_bytes!("../cpp/platform/linux/shader/nv12_readback.comp.spv");
 
 pub fn initialize_shaders() {
     unsafe {
@@ -39,5 +41,7 @@ pub fn initialize_shaders() {
         crate::RGBTOYUV420_SHADER_COMP_SPV_LEN = RGBTOYUV420_SHADER_COMP_SPV.len() as _;
         crate::COMPOSE_SHADER_COMP_SPV_PTR = COMPOSE_SHADER_COMP_SPV.as_ptr();
         crate::COMPOSE_SHADER_COMP_SPV_LEN = COMPOSE_SHADER_COMP_SPV.len() as _;
+        crate::NV12_READBACK_SHADER_COMP_SPV_PTR = NV12_READBACK_SHADER_COMP_SPV.as_ptr();
+        crate::NV12_READBACK_SHADER_COMP_SPV_LEN = NV12_READBACK_SHADER_COMP_SPV.len() as _;
     }
 }
