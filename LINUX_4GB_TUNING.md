@@ -1,5 +1,13 @@
 # Linux 4 GB GPU / NVENC tuning (fork additions)
 
+## Visible version label (`21.0.0-dev14+vibe`) and dashboard startup log
+
+`Cargo.toml` workspace version is set to `21.0.0-dev14+vibe` — **not** `21.0.0-dev15-vibe`. Reason: ALVR computes `protocol_id()` from `major` + `pre` (`21-dev14`). Changing `-dev14` to `-dev15-vibe` would change the protocol ID and break handshake with your already-built `21.0.0-dev14` headset client. Build metadata `+vibe` shows up in `ALVR_VERSION` Display (`v21.0.0-dev14+vibe`) — in the dashboard window title, About tab and `/version` HTTP endpoint — while leaving `pre = dev14` and the headset protocol ID unchanged.
+
+On startup the dashboard process also writes its own Log-tab entry (via `from_dashboard: true`, visible even when not connected to any streamer):
+`ALVR VIBE DASHBOARD STARTUP: version=21.0.0-dev14+vibe build_tag=... dashboard_exe=... driver_lib=...`
+If window title or that line still shows `21.0.0-dev14` without `+vibe`, you launched the old installed `alvr_dashboard` binary (app menu / `/usr/bin`), not the new build. Run the dashboard binary from the new build package explicitly.
+
 ## Build stamp / proving which driver `.so` is loaded
 
 Driver and NVENC code log a loud `Warn` banner (yellow in dashboard Log, also written to SteamVR's driver log via `DriverLog`) with git commit, dirty flag, branch, build tag and the **actual `.so` path loaded by `vrserver`**:
