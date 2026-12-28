@@ -1,11 +1,14 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
 
 #include "EncodePipeline.h"
+#include "EnvConfig.hpp"
 #include "Renderer.hpp"
 
 #include "alvr_server/IDRScheduler.h"
@@ -118,11 +121,9 @@ class Encoder {
     bool encoderMissingLogged = false;
     IDRScheduler idrScheduler;
 
-    // Whether the current pass chain ends in a shader carrying the warp fold,
-    // which is ffr.comp or quad.comp. A colour-correction-only chain does not,
-    // and warping there would move the frame's stamp while leaving the pixels
-    // unwarped, which is worse than not warping at all.
-    bool warpCapableChain = false;
+    // quad.comp, color.comp and ffr.comp all carry the warp fold; Renderer
+    // applies it on the final pass only.
+    bool warpCapableChain = true;
 
     // Format of the swap textures the renderer was built for.
     vk::Format inputFormat = vk::Format::eUndefined;
@@ -218,10 +219,8 @@ public:
                     QUAD_SHADER_COMP_SPV_PTR, QUAD_SHADER_COMP_SPV_PTR + QUAD_SHADER_COMP_SPV_LEN
                 ),
             });
-            warpCapableChain = true;
-        } else {
-            warpCapableChain = settings->m_enableFoveatedEncoding;
         }
+        warpCapableChain = true;
 
         outExtent = rendererCI.outputExtent;
         inputFormat = rendererCI.format;
@@ -238,11 +237,9 @@ public:
         if (!encoder || !renderer.hasValue() || !vkCtxOpt.hasValue()) {
             return false;
         }
-        // The colour pass bakes the input size into specialization constants.
-        if (Settings_Instance()->m_enableColorCorrection) {
-            return false;
-        }
-        // The output image, and the encoder's surface format, follow this.
+        // All passes sample dynamically and derive texel offsets from
+        // textureSize, so input resize no longer needs an encoder rebuild.
+        // The output image and the encoder's surface format still do.
         if (render::unormFormatOf(rendererCI.format) != render::unormFormatOf(inputFormat)) {
             return false;
         }
@@ -353,8 +350,9 @@ public:
     }
 
     // layers, when non-null, are composed instead of copying the first layer.
-    // Layers whose textures are not imported are skipped.
-    void present(
+    // Layers whose textures are not imported are skipped. Returns true when an
+    // encoded packet was handed to VideoSend, false when the frame produced none.
+    bool present(
         u32 leftIdx,
         u32 rightIdx,
         u64 targetTimestampNs,
@@ -364,7 +362,7 @@ public:
     ) {
         if (!encoder) {
             for (int e = 0; e < 2; ++e) {
-                if (waitFds[e] >= 0) {
+                if (waitFds != nullptr && waitFds[e] >= 0) {
                     close(waitFds[e]);
                 }
             }
@@ -373,10 +371,10 @@ public:
                 Error("Encoder not initialized, skipping frames until it is rebuilt.\n");
                 encoderMissingLogged = true;
             }
-            return;
+            return false;
         }
+        auto const tStart = std::chrono::steady_clock::now();
         renderer.get().warpParams = warp;
-        ReportPresent(targetTimestampNs, 0);
         updateFoveationCenters(targetTimestampNs);
         std::vector<render::ComposeLayer> compose;
         if (layers != nullptr) {
@@ -402,25 +400,40 @@ public:
         renderer.get().render(
             ctx(), leftIdx, rightIdx, waitFds, compose.empty() || trivial ? nullptr : &compose
         );
-        ReportComposed(targetTimestampNs, 0);
+        auto const tComposed = std::chrono::steady_clock::now();
 
         encoder->SetParams(GetDynamicEncoderParams());
-        encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
+        encoder->PushFrame(targetTimestampNs, idrScheduler.CheckIDRInsertion());
 
         alvr::FramePacket framePacket;
         if (!encoder->GetEncoded(framePacket)) {
             // No packet for this frame. Sending framePacket anyway would hand
             // uninitialized memory to the NAL parser.
-            return;
+            return false;
         }
+
+        uint64_t const packetTimestamp
+            = framePacket.pts != 0 ? framePacket.pts : targetTimestampNs;
+        auto const now = std::chrono::steady_clock::now();
+        uint64_t const presentOffsetNs = static_cast<uint64_t>(
+            std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(now - tStart)
+                                     .count())
+        );
+        uint64_t const composedOffsetNs = static_cast<uint64_t>(
+            std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(now - tComposed)
+                                     .count())
+        );
+        ReportPresent(packetTimestamp, presentOffsetNs);
+        ReportComposed(packetTimestamp, composedOffsetNs);
 
         ParseFrameNals(
             encoder->GetCodec(),
             framePacket.data,
             framePacket.size,
-            targetTimestampNs,
+            packetTimestamp,
             framePacket.isIDR
         );
+        return true;
     }
 
     void requestIdr() { idrScheduler.InsertIDR(); }

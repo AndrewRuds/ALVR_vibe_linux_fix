@@ -1,9 +1,12 @@
 #include "EncodePipelineNvEnc.h"
+#include "EnvConfig.hpp"
 #include "alvr_server/Logger.h"
 #include "alvr_server/bindings.h"
 #include "ffmpeg_helper.h"
 #include <ALVR-common/packet_types.h>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 
 extern "C" {
@@ -164,9 +167,10 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
             }
         }
 
-        char preset[] = "p0";
-        // replace 0 with preset number
-        preset[1] += settings->m_nvencQualityPreset;
+        char presetBuf[] = "p0";
+        presetBuf[1] += std::clamp(int(settings->m_nvencQualityPreset), 1, 7);
+        const char* presetEnv = std::getenv("ALVR_NVENC_PRESET");
+        const char* preset = (presetEnv != nullptr && *presetEnv != '\0') ? presetEnv : presetBuf;
         av_opt_set(encoder_ctx->priv_data, "preset", preset, 0);
 
         if (settings->m_nvencAdaptiveQuantizationMode == 1) {
@@ -179,10 +183,29 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
             av_opt_set_int(encoder_ctx->priv_data, "weighted_pred", 1, 0);
         }
 
-        av_opt_set_int(encoder_ctx->priv_data, "tune", settings->m_nvencTuningPreset, 0);
+        long long multiPass = envInt("ALVR_NVENC_MULTIPASS", settings->m_nvencMultiPass);
+        av_opt_set_int(encoder_ctx->priv_data, "multipass", multiPass, 0);
+
+        long long tune = envInt("ALVR_NVENC_TUNING", settings->m_nvencTuningPreset);
+        av_opt_set_int(encoder_ctx->priv_data, "tune", tune, 0);
         av_opt_set_int(encoder_ctx->priv_data, "zerolatency", 1, 0);
-        // Delay isn't actually a delay instead its how many surfaces to encode at a time
-        av_opt_set_int(encoder_ctx->priv_data, "delay", 1, 0);
+        // FFmpeg's nvenc delay option is async_depth: >0 holds packets back one
+        // or more frames. 0 emits encoded frames immediately.
+        long long delayFrames = std::max(0LL, envInt("ALVR_NVENC_DELAY", settings->m_nvencPipelineDelay));
+        av_opt_set_int(encoder_ctx->priv_data, "delay", delayFrames, 0);
+        long long surfaces = std::max(0LL, envInt("ALVR_NVENC_SURFACES", settings->m_nvencSurfaces));
+        if (surfaces > 0) {
+            // Each registered NVENC surface also pins a CUDA input frame buffer.
+            av_opt_set_int(encoder_ctx->priv_data, "surfaces", std::max(2LL, surfaces), 0);
+        }
+        Info(
+            "NvEnc settings: preset=%s multipass=%lld tune=%lld delay=%lld surfaces=%lld\n",
+            preset,
+            multiPass,
+            tune,
+            delayFrames,
+            surfaces
+        );
         av_opt_set_int(encoder_ctx->priv_data, "forced-idr", 1, 0);
         // work around ffmpeg default not working for older NVIDIA cards
         av_opt_set_int(encoder_ctx->priv_data, "b_ref_mode", 0, 0);
@@ -336,16 +359,46 @@ void alvr::EncodePipelineNvEnc::releaseCuda() {
 #endif
 
 void alvr::EncodePipelineNvEnc::SetParams(FfiDynamicEncoderParams params) {
-    if (!params.updated) {
+    if (!params.updated || params.bitrate_bps <= 0) {
         return;
     }
-    // Survives encoder rebuilds; see the note on the variable.
+    // Survives encoder rebuilds; see the note on the variable. Always record the
+    // latest target even when the NVENC reconfigure itself is throttled below.
     last_known_bitrate_bps = params.bitrate_bps;
+
+    auto const* settings = Settings_Instance();
+    long long minIntervalMs = std::max(
+        0LL,
+        envInt("ALVR_NVENC_RECONFIG_INTERVAL_MS", settings->m_nvencReconfigIntervalMs)
+    );
+    double minChangePct
+        = std::max(0.0, envDouble("ALVR_NVENC_RECONFIG_MIN_PCT", settings->m_nvencReconfigMinChangePct));
+
+    auto now = std::chrono::steady_clock::now();
+    if (m_appliedBitrateBps > 0) {
+        double changePct = std::abs(double(params.bitrate_bps) - double(m_appliedBitrateBps))
+            * 100.0 / double(m_appliedBitrateBps);
+        double elapsedMs
+            = std::chrono::duration<double, std::milli>(now - m_lastBitrateApply).count();
+        bool intervalOk = minIntervalMs <= 0 || elapsedMs >= double(minIntervalMs);
+        bool changeOk = minChangePct <= 0 || changePct >= minChangePct;
+        if (!intervalOk || !changeOk) {
+            return;
+        }
+    }
+
+    float framerate = params.framerate > 0 ? params.framerate : float(settings->m_refreshRate);
+    if (framerate <= 0) {
+        framerate = 90.f;
+    }
     encoder_ctx->bit_rate = params.bitrate_bps;
-    encoder_ctx->framerate = AVRational { int(params.framerate * 1000), 1000 };
-    encoder_ctx->rc_buffer_size = encoder_ctx->bit_rate / params.framerate;
+    encoder_ctx->framerate = AVRational { int(framerate * 1000), 1000 };
+    encoder_ctx->rc_buffer_size = encoder_ctx->bit_rate / framerate;
     encoder_ctx->rc_max_rate = encoder_ctx->bit_rate;
     encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size;
+    m_appliedBitrateBps = params.bitrate_bps;
+    m_lastBitrateApply = now;
+    Info("NvEnc bitrate applied: %.2f Mbps\n", params.bitrate_bps / 1e6);
 }
 
 void alvr::EncodePipelineNvEnc::PushFrame(uint64_t targetTimestampNs, bool idr) {

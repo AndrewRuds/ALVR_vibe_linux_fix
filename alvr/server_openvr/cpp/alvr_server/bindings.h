@@ -139,7 +139,14 @@ struct Settings {
     bool m_fillerData;
     unsigned int m_entropyCoding;
     bool m_forceSwEncoding;
+    bool m_swAllowFallback;
     unsigned int m_swThreadCount;
+    unsigned int m_nvencPipelineDelay;
+    unsigned int m_nvencSurfaces;
+    long long m_linuxGuardSleepMs;
+    long long m_linuxRetryIntervalMs;
+    long long m_nvencReconfigIntervalMs;
+    long long m_nvencReconfigMinChangePct;
 
     unsigned int m_nvencTuningPreset;
     unsigned int m_nvencMultiPass;

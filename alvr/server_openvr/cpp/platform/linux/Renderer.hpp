@@ -176,6 +176,9 @@ class Renderer {
 
     Image inputImages[ImageCount];
     Image stagingImgs[StagingImgCount];
+    // How many staging images are actually allocated for the current pass chain
+    // (one when only a single pass runs, two when an intermediate is needed).
+    u32 m_stagingCount = 0;
     Output output;
 
     vk::QueryPool timestampPool;

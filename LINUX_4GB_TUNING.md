@@ -1,0 +1,104 @@
+# Linux 4 GB GPU / NVENC tuning (fork additions)
+
+Changes on top of `claude/happy-einstein-9esbbg`, targeted at RTX 3050 Ti Mobile 4 GB + Intel iGPU desktop (KDE on iGPU, SteamVR/ALVR/VRChat on NVIDIA) with ALVR over USB.
+
+## What changed in code
+
+- **Zero NVENC output delay by default + correct timestamps**: `delay` (FFmpeg `async_depth`) defaults to `0` instead of `1`, `PushFrame` now receives the real target timestamp instead of `0` (previously every NVENC frame got `pts = 0`), and `ParseFrameNals` uses the encoded packet's own `pts` instead of the current loop's timestamp.
+- **Faster, cleaner encode worker**: once writer `sync_file` fences signal in the worker's `poll`, their fds are closed and **not** imported again as Vulkan semaphores (no double fence wait), and the fixed `4 ms` guard sleep is **0 ms** when fences were ready (fallback 3 ms only when fences are missing or timed out). Sub-ms `poll` timeouts now round up instead of busy-spinning.
+- **Real timings + drop counters**: `ReportPresent`/`ReportComposed` report actual measured intervals instead of hardcoded `0`. The worker logs a 5-second summary **only when frames were dropped**:
+  `Encode worker drops (last 5s): mailbox_overwrite=... age_limit=... stale_generation=... no_packet=...`
+- **Automatic encoder recovery instead of going permanently `Idle`**: NVENC init failures (e.g. temporary VRAM exhaustion at high resolution) and worker exceptions tear down and schedule a retry after a cooldown instead of requiring a manual client reconnect.
+- **NVENC dynamic bitrate without 1 Hz resets/IDRs**:
+  - C++ `SetParams` throttles bitrate reconfigurations (default: at most every 2 s and only on >= 10 % change).
+  - New FFmpeg patch `alvr/xtask/patches/0009-nvenc-dynamic-bitrate-without-encoder-reset.patch` sets `resetEncoder = 0` and `forceIDR = 0` on dynamic bitrate reconfig (Windows ALVR parity; bundled FFmpeg otherwise resets NVENC and forces an IDR on every bitrate update).
+- **NVENC options actually applied**: `multi_pass` from settings is now passed to `multipass`, plus env overrides for preset/tuning/multipass.
+- **Color correction / PC sharpening keeps head-pose reprojection**: `color.comp` now folds the rotational warp (applied on the last pass only, so chains with FFR never double-warp), uses `textureSize` for the sharpening kernel, and no longer blocks `tryReplaceInputs` on input texture changes.
+- **Opt-in software fallback**: CPU `x264` fallback on NVENC failure is disabled by default (it only supports H.264 and silently caused heavy CPU load); can be re-enabled via setting or env.
+- **Lower staging VRAM**: staging images are allocated according to the number of passes actually used (single-pass chains allocate one instead of two full-stereo RGBA buffers).
+- **Rebuild compatibility on modern NVIDIA drivers**: `nv-codec-headers` bumped to `13.0.19.1` (needed by NVIDIA 570+, fixes NVENC on 580+/590+/610+ drivers; PR #3434 equivalent).
+
+## Building on the Arch RTX host
+
+`prepare-deps --platform linux` wipes and rebuilds `deps/linux` with the new `nv-codec-headers` and the new `0009` patch. Do **not** pass `--no-nvidia` on this machine.
+
+```bash
+git submodule update --init
+# Full rebuild including new FFmpeg + nv-codec-headers + 0009 patch (recommended):
+cargo xtask prepare-deps --platform linux
+cargo xtask build-streamer --release --keep-config
+# Output: build/alvr_streamer_linux
+```
+
+- To use the LTO `distribution` profile (`lto = true` in root `Cargo.toml`), use `cargo xtask package-streamer` (slower build; archive produced).
+- For a **quick C++/Rust-only iteration** (if your existing `deps/` NVENC already works), skip `prepare-deps` and just run `cargo xtask build-streamer --release --keep-config`. The C++ `SetParams` throttle works immediately; the `0009` FFmpeg patch and `nv-codec-headers` bump only apply after the next `prepare-deps`.
+- Install/run using your usual method (`alvr_dashboard` inside `build/alvr_streamer_linux`), and make sure the headset client matches the streamer protocol version. No client rebuild is required for the server changes here (no new settings are sent to old client fields differently; existing client fields unchanged).
+
+## New dashboard settings
+
+All under **Video → Encoder config** (restart SteamVR after changing):
+
+| Setting | Default | Env override | Meaning |
+|---|---|---|---|
+| `NVENC → Pipeline delay (frames)` | `0` | `ALVR_NVENC_DELAY` | Extra NVENC frames held back (`async_depth`). Keep `0`. |
+| `NVENC → Surfaces (concurrent frames)` | `0` (auto = 4) | `ALVR_NVENC_SURFACES` | Registered NVENC surfaces; each pins a full RGBA CUDA input frame in VRAM. Try `3` (or `2`) on 4 GB cards; if `GetEncoded` EAGAIN / `no_packet` drops rise, go back to `0`. |
+| `Software (CPU) encoding → Allow software fallback on failure` | off | `ALVR_SW_FALLBACK` | Allow CPU `x264` when hardware encoder fails (only for H.264). |
+| `Linux encoder tuning → Guard sleep (ms)` | `0` | `ALVR_GUARD_SLEEP_MS` | Extra sleep on worker when writer fences were ready. When fences are missing/timed out, at least 3 ms is used unless `ALVR_NO_FENCE_GUARD_SLEEP_MS` overrides. |
+| `Linux encoder tuning → Encoder retry interval (ms)` | `1500` | `ALVR_ENCODER_RETRY_MS` | Cooldown before retrying failed encoder creation (min 100 ms). |
+| `Linux encoder tuning → Bitrate reconfigure interval (ms)` | `2000` | `ALVR_NVENC_RECONFIG_INTERVAL_MS` | Minimum time between forwarding dynamic bitrate updates to NVENC (`0` = no interval limit). |
+| `Linux encoder tuning → Bitrate reconfigure min change (%)` | `10` | `ALVR_NVENC_RECONFIG_MIN_PCT` | Ignore dynamic bitrate changes smaller than this % of last applied bitrate (`0` = no threshold). |
+
+## What reduces NVIDIA VRAM in this branch (and knobs to test more)
+
+Already built in:
+- **Fewer staging RGBA buffers**: single-pass chains allocate one stereo RGBA staging image instead of two (saves tens of MB depending on input render size).
+- **Fewer encoder/CUDA rebuilds**: `tryReplaceInputs` now works even with color correction, and less VRAM churn avoids spiking memory usage and triggering temporary OOM.
+- **Automatic OOM recovery without x264 churn**: NVENC init OOM no longer spawns a CPU x264 path or permanently kills the stream — it frees encoder/renderer resources and retries after cooldown. Your branch's own CUDA-import and CUDA-context leak fixes (`04381dce`, `ca2bc0a8`) are kept.
+
+Knobs/config to reduce VRAM further:
+1. **`NVENC → Surfaces` (`surfaces` / `ALVR_NVENC_SURFACES`)**: FFmpeg NVENC defaults to 4 surfaces and each registered input surface also pins an RGBA frame in CUDA device memory. Dropping to `3` can save roughly one full frame worth of VRAM (often 30–60 MB at VR resolutions). Only set `2` if stable — too few surfaces with async encode can cause backpressure (`no_packet` drops in the new drop log).
+2. **Match resolutions to avoid oversized intermediate staging**: ALVR's `stagingImgs[0]` is allocated at **SteamVR's input render size** (`inputEyeExtent`), not encode size. Keep SteamVR render resolution and ALVR `emulated_headset_view_resolution` / `transcoding_view_resolution` equal (SteamVR per-app at 100%) so SteamVR's swap textures and ALVR staging are the smaller target size.
+3. **Keep KDE/desktop apps on the Intel iGPU** (`prime-run` only on SteamVR + VR games) so compositor/desktop/browser VRAM isn't sitting in NVIDIA memory.
+4. **Not yet implemented (bigger future VRAM + bandwidth win)**: converting to NV12 in ALVR's Vulkan compute shader and feeding NV12 surfaces to NVENC instead of RGBA — shrinks NVENC input surfaces and CUDA uploads from 4 bytes/pixel to 1.5 bytes/px (~60 % less). Not included in this pass because it needs on-device testing of the Vulkan layout/color conversion.
+
+Extra environment-only NVENC knobs:
+
+| Env var | Effect |
+|---|---|
+| `ALVR_NVENC_PRESET` | FFmpeg NVENC preset string (`p1` fastest … `p5`/`p6` slower, e.g. `p3` for more quality on 3050 Ti if NVENC keeps up). |
+| `ALVR_NVENC_TUNING` | FFmpeg `tune`: `1` High quality, `2` Low latency (default), `3` Ultra low latency, `4` Lossless. |
+| `ALVR_NVENC_MULTIPASS` | FFmpeg `multipass`: `0` Disabled, `1` Quarter resolution, `2` Full resolution. |
+| `ALVR_NO_FENCE_GUARD_SLEEP_MS` | Sleep in ms when writer fences are missing/timed out (default `max(3, guard_sleep_ms)`). |
+| `ALVR_FENCE_DISARM_THRESHOLD` | Consecutive writer fence poll timeouts before disabling CPU fence polling until next encoder rebuild (default `30`, `0` disables disarming). |
+| `ALVR_NV_CODEC_HEADERS_VERSION` | Build-time (`prepare-deps`) override for `nv-codec-headers` tag version, e.g. `12.1.14.0` for drivers < 570. |
+
+## Passing env overrides (important: must reach `vrserver`)
+
+The encoder runs inside `vrserver`. Env vars exported only on `alvr_dashboard` will **not** reach SteamVR if Steam is already running (the already-running Steam client spawns `vrserver` with its own environment). Put them directly in **SteamVR's launch options**, before the wrapper command.
+
+Example (keeps NVIDIA offload on hybrid laptop; adjust `vrmonitor.sh` path to your Steam library):
+
+```text
+ALVR_NVENC_DELAY=0 ALVR_SW_FALLBACK=0 __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json ~/.local/share/Steam/steamapps/common/SteamVR/bin/vrmonitor.sh %command%
+```
+
+Or with `prime-run` (env vars before `prime-run` are inherited by the command):
+
+```text
+ALVR_NVENC_DELAY=0 ALVR_SW_FALLBACK=0 prime-run ~/.local/share/Steam/steamapps/common/SteamVR/bin/vrmonitor.sh %command%
+```
+
+## How to read the logs to tell GPU/VRAM from decode/network
+
+1. Confirm hardware encoder is actually running: `Using NvEnc encoder` and `NvEnc settings: preset=... multipass=... tune=... delay=0` in the ALVR Log tab. `Using software (x264) encoder` should never appear unless you enabled fallback. Also check `Encoding on Vulkan device N: ...` — it must name the **NVIDIA** GPU, not Intel.
+2. Watch the new `Encode worker drops (last 5s): ...` lines during a stutter:
+   - `mailbox_overwrite` / `age_limit` high → **the worker cannot finish one frame within the frame period**. That's GPU/VRAM stall (or 4 ms fallback sleep / fence timeouts), not bitrate. Lower SteamVR render resolution / emulated headset resolution, lower VRChat textures, or check `nvidia-smi` VRAM.
+   - `no_packet` high (and `mailbox_overwrite` low) → encoder not returning packets in time (rate-control/VBV bursts or NVENC backpressure).
+   - Worker drop lines absent while headset still stutters → frames are being produced on time; suspect **headset decoder load** (try H.264/CAVLC or slightly lower resolution) or **USB/ADB transport** (check `lsusb -t` for `480M` vs `5000M`, and network/USB latency in ALVR stats).
+3. Suggested baseline for RTX 3050 Ti 4 GB + HEVC + wired ALVR:
+   - `Pipeline delay`: `0`
+   - `NVENC quality_preset`: `P1`–`P3` (`P2`–`P3` if smooth at target res), `tuning_preset`: `LowLatency` (or `UltraLowLatency` to test)
+   - `transcoding_view_resolution` = `emulated_headset_view_resolution` (same per-eye resolution), SteamVR per-app render resolution for VRChat at `100%` so nothing renders extra pixels before ALVR downscales
+   - Foveated encoding **on** (shrinks encoded resolution and keeps warp active); client-side upscaling/post-processing off (unreliable)
+   - Color correction **can** be enabled now for server-side sharpening without losing warp — test with e.g. `sharpening` ~0.3–0.6 (costs one small compute pass)
+   - Keep constant bitrate at a value your USB link handles cleanly (e.g. 100–200 Mbps HEVC) while testing; with `0009` + throttle applied, adaptive bitrate is also safer to test.

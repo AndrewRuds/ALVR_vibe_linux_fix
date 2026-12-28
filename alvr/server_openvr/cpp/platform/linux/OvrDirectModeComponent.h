@@ -108,8 +108,16 @@ private:
 
     // Written by the event loop thread, applied and advanced by the
     // compositor thread at the top of Present.
-    enum class EncoderState { Idle, RebuildRequested, Streaming, ShutdownRequested };
+    enum class EncoderState {
+        Idle,
+        RebuildRequested,
+        Streaming,
+        RetryPending,
+        ShutdownRequested,
+    };
     std::atomic<EncoderState> m_encoderState { EncoderState::Idle };
+    // Compositor-thread only cooldown for automatic recovery after encoder failure.
+    std::chrono::steady_clock::time_point m_nextEncoderRetry {};
 
     std::mutex m_presentMutex;
 
@@ -188,6 +196,14 @@ private:
     // instead of taxing every frame.
     uint32_t m_gpuWaitConsecTimeouts = 0;
     bool m_gpuWaitPollDisarmed = false;
+
+    // Dropped-job counters, logged in batches every few seconds instead of
+    // per-frame spam. Atomic because Present (compositor thread) and the encode
+    // worker both increment them.
+    std::atomic<uint64_t> m_dropMailboxOverwrite { 0 };
+    std::atomic<uint64_t> m_dropAgeLimit { 0 };
+    std::atomic<uint64_t> m_dropStaleGeneration { 0 };
+    std::atomic<uint64_t> m_dropNoPacket { 0 };
 
     // Written by the event loop thread in SetViewParams, read by the worker.
     // Invalid until the client's projection arrives, and the reprojection

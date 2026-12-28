@@ -265,7 +265,11 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
     if enable_nvenc {
         #[cfg(target_os = "linux")]
         {
-            let codec_header_version = "12.1.14.0";
+            // nv-codec-headers 12.1.14.0 breaks NVENC on NVIDIA drivers 580+.
+            // 13.0.19.1 works on drivers >= 570 (override via
+            // ALVR_NV_CODEC_HEADERS_VERSION for older drivers, e.g. 12.1.14.0).
+            let codec_header_version = std::env::var("ALVR_NV_CODEC_HEADERS_VERSION")
+                .unwrap_or_else(|_| "13.0.19.1".to_string());
             let temp_download_dir = deps_path.join("dl_temp");
             command::download_and_extract_zip(
                 &format!("https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n{codec_header_version}.zip"),

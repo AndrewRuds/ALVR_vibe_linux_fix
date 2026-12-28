@@ -2,6 +2,7 @@
 
 #include "alvr_server/bindings.h"
 
+#include <algorithm>
 #include <optional>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
@@ -536,6 +537,7 @@ Renderer::Renderer(
     VkContext const& vkCtx, RendererCreateInfo& createInfo, std::vector<PipelineCreateInfo> pipeCIs
 ) {
     outExtent = createInfo.outputExtent;
+    m_stagingCount = static_cast<u32>(std::min<size_t>(pipeCIs.size(), StagingImgCount));
 
     createInputs(vkCtx, createInfo);
 
@@ -1004,9 +1006,8 @@ void Renderer::render(
     };
 
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
-        Image* nextOut = pipeIdx + 1 == pipes.size()
-            ? &output.image
-            : &stagingImgs[(pipeIdx + 1) % StagingImgCount];
+        u32 stagingIdx = m_stagingCount > 0 ? (pipeIdx + 1) % m_stagingCount : 0;
+        Image* nextOut = pipeIdx + 1 == pipes.size() ? &output.image : &stagingImgs[stagingIdx];
         vk::Extent2D targetExtent = pipeIdx + 1 == pipes.size() ? outExtent
                                                                 : vk::Extent2D {
                                                                       .width = eyeExtent.width * 2,
@@ -1034,8 +1035,14 @@ void Renderer::render(
             vk::PipelineStageFlagBits::eComputeShader
         );
 
+        // Fold the head-pose warp into the final pass only so chains with both
+        // colour correction and foveated encoding do not warp twice.
+        PushConstants passConstants = pushConstants;
+        if (pipeIdx + 1 != pipes.size()) {
+            passConstants.warp.enabled = 0;
+        }
         pipes[pipeIdx].render(
-            vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, pushConstants
+            vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, passConstants
         );
         prev = nextOut;
     }
@@ -1101,8 +1108,8 @@ void Renderer::createInputs(VkContext const& vkCtx, RendererCreateInfo& createIn
     stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
         | vk::ImageUsageFlagBits::eStorage;
 
-    for (auto& img : stagingImgs) {
-        img = createImage(vkCtx, stagingImgCI);
+    for (u32 i = 0; i < m_stagingCount; ++i) {
+        stagingImgs[i] = createImage(vkCtx, stagingImgCI);
     }
 }
 

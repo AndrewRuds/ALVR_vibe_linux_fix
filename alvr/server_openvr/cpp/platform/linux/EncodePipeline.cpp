@@ -1,8 +1,10 @@
 #include "EncodePipeline.h"
 
+#include <ALVR-common/packet_types.h>
 #include <string>
 
 #include "EncodePipelineNvEnc.h"
+#include "EnvConfig.hpp"
 #include "EncodePipelineSW.h"
 #include "EncodePipelineVAAPI.h"
 #include "alvr_server/Logger.h"
@@ -16,11 +18,12 @@ extern "C" {
 // TODO: Uninheritance this
 void alvr::EncodePipeline::SetParams(FfiDynamicEncoderParams params) {
     if (params.updated) {
-        encoder_ctx->bit_rate = params.bitrate_bps / params.framerate * 60.0;
-        encoder_ctx->framerate = AVRational { 60, 1 };
-        encoder_ctx->rc_buffer_size = encoder_ctx->bit_rate / 60.0 * 1.1;
+        float framerate = params.framerate > 0 ? params.framerate : 90.f;
+        encoder_ctx->bit_rate = params.bitrate_bps;
+        encoder_ctx->framerate = AVRational { int(framerate * 1000), 1000 };
+        encoder_ctx->rc_buffer_size = encoder_ctx->bit_rate / framerate;
         encoder_ctx->rc_max_rate = encoder_ctx->bit_rate;
-        encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size / 4 * 3;
+        encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size;
     }
 }
 
@@ -80,7 +83,20 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
         }
     }
 
-    // Software fallback. Slow and CPU heavy, but works on any GPU.
+    // Software fallback is opt-in: silently switching a H.264 stream to CPU x264
+    // makes lag look like a network problem, and x264 cannot encode HEVC/AV1 at all.
+    bool allowFallback
+        = alvr::envBool("ALVR_SW_FALLBACK", Settings_Instance()->m_swAllowFallback);
+    if (!allowFallback || Settings_Instance()->m_codec != ALVR_CODEC_H264) {
+        Error(
+            "Hardware encoder unavailable and software fallback is %s (codec %d). "
+            "Lower resolution/VRAM use; encoder setup will be retried automatically.",
+            allowFallback ? "not supported for this codec" : "disabled",
+            int(Settings_Instance()->m_codec)
+        );
+        return nullptr;
+    }
+
     try {
         auto sw = std::make_unique<alvr::EncodePipelineSW>(
             vk_ctx, input_frame.image(), vk::Format(input_frame.format()), width, height
@@ -111,7 +127,7 @@ bool alvr::EncodePipeline::GetEncoded(FramePacket& packet) {
     }
     packet.data = encoder_packet->data;
     packet.size = encoder_packet->size;
-    packet.pts = encoder_packet->pts;
+    packet.pts = encoder_packet->pts > 0 ? uint64_t(encoder_packet->pts) : 0;
     packet.isIDR = (encoder_packet->flags & AV_PKT_FLAG_KEY) != 0;
     return true;
 }

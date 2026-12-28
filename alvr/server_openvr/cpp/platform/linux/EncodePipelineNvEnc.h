@@ -3,6 +3,7 @@
 #include "EncodePipeline.h"
 #include "VkContext.hpp"
 #include "ffmpeg_helper.h"
+#include <chrono>
 #include <functional>
 #include <memory>
 
@@ -35,6 +36,11 @@ private:
     AVBufferRef* hw_ctx = nullptr;
     std::unique_ptr<AVFrame, std::function<void(AVFrame*)>> vk_frame;
     AVFrame* hw_frame = nullptr;
+
+    // Last bitrate actually handed to FFmpeg NVENC; used to throttle rate-control
+    // reconfigurations without skipping the initial setup.
+    int64_t m_appliedBitrateBps = 0;
+    std::chrono::steady_clock::time_point m_lastBitrateApply {};
 
 #ifdef ALVR_HAVE_CUDA_INTEROP
     void importOutputToCuda(VkFrame& input_frame);

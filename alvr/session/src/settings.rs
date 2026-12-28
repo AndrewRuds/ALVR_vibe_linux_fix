@@ -157,6 +157,53 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub rc_average_bitrate: i64,
     #[schema(flag = "steamvr-restart")]
     pub enable_weighted_prediction: bool,
+    #[schema(strings(
+        display_name = "Pipeline delay (frames)",
+        help = "Number of extra NVENC frames to keep in flight. 0 is lowest latency. Env ALVR_NVENC_DELAY overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 4, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub pipeline_delay: u32,
+    #[schema(strings(
+        display_name = "Surfaces (concurrent frames)",
+        help = "0 = automatic (4). Each surface holds a full RGBA input frame in VRAM; setting 2 or 3 saves VRAM on 4 GB GPUs if NVENC stays stable. Env ALVR_NVENC_SURFACES overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 8, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub surfaces: u32,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct LinuxEncoderConfig {
+    #[schema(strings(
+        display_name = "Guard sleep (ms)",
+        help = "Extra sleep before reading textures when writer fences are present. When fences are missing or timed out, at least 3 ms is used. Env ALVR_GUARD_SLEEP_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub guard_sleep_ms: u64,
+
+    #[schema(strings(
+        display_name = "Encoder retry interval (ms)",
+        help = "Cooldown before retrying hardware encoder setup after an initialization or runtime failure. Env ALVR_ENCODER_RETRY_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub retry_interval_ms: u64,
+
+    #[schema(strings(
+        display_name = "Bitrate reconfigure interval (ms)",
+        help = "Minimum time between forwarding dynamic bitrate changes to NVENC. Limits NVENC rate-control resets. Env ALVR_NVENC_RECONFIG_INTERVAL_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub bitrate_reconfig_interval_ms: u64,
+
+    #[schema(strings(
+        display_name = "Bitrate reconfigure min change (%)",
+        help = "Ignore dynamic bitrate changes smaller than this percentage of the last applied value. Env ALVR_NVENC_RECONFIG_MIN_PCT overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 50, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub bitrate_reconfig_min_change_pct: u32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -203,6 +250,14 @@ pub struct SoftwareEncodingConfig {
     #[schema(strings(display_name = "Encoder thread count"))]
     #[schema(flag = "steamvr-restart")]
     pub thread_count: u32,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Allow software fallback on failure",
+        help = "Linux only. Fall back to CPU x264 when the hardware encoder fails to initialize. Off by default: x264 can only encode H.264 and causes heavy CPU load, so NVENC failures are reported clearly and retried instead."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub allow_fallback: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -302,6 +357,11 @@ CABAC produces better compression but it's significantly slower and may lead to 
 
     #[schema(strings(display_name = "Software (CPU) encoding"))]
     pub software: SoftwareEncodingConfig,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(display_name = "Linux encoder tuning"))]
+    #[schema(flag = "steamvr-restart")]
+    pub linux: LinuxEncoderConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1823,6 +1883,15 @@ pub fn session_settings_default() -> SettingsDefault {
                     rc_max_bitrate: -1,
                     rc_average_bitrate: -1,
                     enable_weighted_prediction: false,
+                    pipeline_delay: 0,
+                    surfaces: 0,
+                },
+                linux: LinuxEncoderConfigDefault {
+                    gui_collapsed: true,
+                    guard_sleep_ms: 0,
+                    retry_interval_ms: 1500,
+                    bitrate_reconfig_interval_ms: 2000,
+                    bitrate_reconfig_min_change_pct: 10,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,
@@ -1840,6 +1909,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: true,
                     force_software_encoding: false,
                     thread_count: 0,
+                    allow_fallback: false,
                 },
             },
             mediacodec_extra_options: {
