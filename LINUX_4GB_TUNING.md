@@ -17,8 +17,8 @@ Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, 
 
 **How it works:**
 1. After ALVR's normal Vulkan render pass on NVIDIA, a compute shader (`nv12_readback.comp`) converts the final RGBA image to **NV12** (BT.709 full-range, 1.5 B/px instead of 4 B/px) directly into a host-visible linear `VkBuffer` (in RAM, no NVIDIA VRAM for the buffer). Waits on a Vulkan fence — no CUDA context, no `cuStreamSynchronize`, no NVENC.
-2. A dedicated thread uploads host NV12 frames into VAAPI surfaces (`av_hwframe_transfer_data` -> driver `hwupload` path) and encodes `h264_vaapi` or `hevc_vaapi` with `async_depth=1` (minimum valid FFmpeg VAAPI parallelism), CBR rate control and `max_b_frames = 0`.
-3. Overload safety: only **unencoded input jobs** are dropped when queue is full — already-encoded packets are sent in order with their own `pts`, so P-frame reference chains never corrupt.
+2. A dedicated thread uploads host NV12 frames (from CPU-cacheable coherent host RAM) into VAAPI surfaces (`av_hwframe_transfer_data`) drawn from a **dynamic** VAAPI surface pool (`initial_pool_size=0`) and encodes `h264_vaapi` or `hevc_vaapi` with `compression_level=7` (fastest), `async_depth=2`, CBR (500 ms VBV), `refs=1` and `max_b_frames = 0`.
+3. Overload safety: only **unencoded input jobs** are dropped when queue is full — already-encoded packets are sent in order with their own `pts`, so P-frame reference chains never corrupt. **IDR requests are never lost**: if an IDR frame is dropped by backpressure or queue trimming, its IDR flag is carried over to the next frame that actually enters the encoder (`m_idrPending`).
 
 ### Toggle in dashboard settings (restart SteamVR after changing)
 
@@ -27,6 +27,8 @@ Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, 
   - `Unencoded queue depth` (default `1`, range 1–4)
   - `Packet wait timeout (ms)` (default `3`)
   - `Fall back to NVENC on Intel failure` (default `true` — safe to try: if Intel VAAPI fails to init, it warns and keeps running on NVENC)
+  - `QSV compression level (speed)` (default `7` = fastest; `0` = driver default quality; `1` = higher quality, slower)
+  - `QSV internal parallelism` (`async_depth`, default `2`, range 1–4; higher overlaps Intel encode better, adds ~1 frame pipeline latency per extra unit)
 
 Prerequisites on the RTX host: `sudo pacman -S --needed intel-media-driver libva libva-utils` and verify `vainfo --display drm --device /dev/dri/by-path/pci-0000:00:02.0-render` shows `VAEntrypointEncSlice` or `EncSliceLP` for H264/HEVC. Codec must be HEVC or H.264 (AV1 falls back to NVENC on Alder Lake-P). **No `prepare-deps` or client rebuild needed** — FFmpeg already builds `h264_vaapi`/`hevc_vaapi` alongside NVENC.
 
@@ -36,15 +38,31 @@ Prerequisites on the RTX host: `sudo pacman -S --needed intel-media-driver libva
 |---|---|---|
 | `ALVR_ENCODER_BACKEND` | `nvenc` / `vaapi-intel` (default: setting toggle) | Fast backend switch without touching session.json |
 | `ALVR_INTEL_VAAPI_DEVICE` | e.g. `/dev/dri/renderD128` (default: auto scan `/sys/class/drm/renderD*/device/vendor` for `0x8086`) | Force Intel render node |
+| `ALVR_INTEL_VAAPI_DRIVER` | `iHD` (default), or `none` | Force VAAPI driver via `vaSetDriverName` |
 | `ALVR_INTEL_VAAPI_QUEUE` | `1`–`4` (default setting `1`) | Unencoded input queue cap |
 | `ALVR_INTEL_VAAPI_WAIT_MS` | `0`–`20` (default setting `3`) | Packet wait budget per frame |
 | `ALVR_INTEL_VAAPI_FALLBACK_NVENC` | `1`/`0` (default setting `1`) | Fallback to NVENC on Intel failure |
+| `ALVR_INTEL_VAAPI_COMPRESSION` | `0`–`7` (default setting `7`) | VAAPI `quality_level` (higher = faster) |
+| `ALVR_INTEL_VAAPI_ASYNC_DEPTH` | `1`–`4` (default setting `2`) | FFmpeg VAAPI `async_depth` |
+| `ALVR_INTEL_VAAPI_RC_MODE` | `CBR` (default), `CQP`, `VBR` | Rate control mode override |
+| `ALVR_INTEL_VAAPI_QP` | `1`–`51` (default `24`) | QP when `ALVR_INTEL_VAAPI_RC_MODE=CQP` |
+
+If CBR rate control still stalls, test CQP (no rate-control VBV buffering at all, ~constant latency, stream bitrate floats with scene complexity) via SteamVR launch options:
+`ALVR_INTEL_VAAPI_RC_MODE=CQP ALVR_INTEL_VAAPI_QP=24 %command%`
 
 ### Verify and compare
 
 Run `bash scripts/vram-log.sh ~/vram_nvenc_vs_qsv.txt` for each mode and compare peak VRAM (`used`) and jitter:
 - Check `/tmp/alvr-tuning-build.log` (or dashboard Log): look for `=== INTEL QUICK SYNC ACTIVE codec=... device=... ===` (also printed as `Warn` when `avcodec_open2` succeeded). If Intel init failed, you will see `Intel Quick Sync unavailable (...)` and fallback message.
-- `Encode worker drops (last 5s)` lines now also reflect QSV behavior (`no_packet` if encode exceeds packet wait budget or queue drops happen).
+- Every 5 s the backend prints:
+  `INTEL QSV STATS thread_fps=... packet_fps=... nv12_ms=... upload_ms=... encode_ms=... drops_slot_starved=... drops_queue_unencoded=... errors=... y_mean=...`
+  - `thread_fps` / `packet_fps` should be close to headset refresh rate. If low, look at which stage is slow:
+    - `nv12_ms` high → NVIDIA compute shader / readback fence wait is slow.
+    - `upload_ms` high → CPU copy into VAAPI surfaces (`vaMapBuffer` / memcpy) is slow.
+    - `encode_ms` high → Intel QSV submit/sync or RC mode is slow (try `compression_level=7`, `async_depth=2`/`3`, or `RC_MODE=CQP`).
+  - `errors` > 0 → surface allocation or upload/send_frame errors.
+  - `y_mean` should be a plausible luma mean (roughly 20–220 depending on scene; near 0 or stuck constant suggests bridge shader output is blank).
+- `Encode worker drops (last 5s)` lines also reflect QSV behavior (`no_packet` when encode exceeds packet wait budget or input frames were starved).
 - Compare identical resolution/codec/bitrate: `ALVR_ENCODER_BACKEND=nvenc` vs `ALVR_ENCODER_BACKEND=vaapi-intel` in SteamVR launch options. To switch backends via env you still restart SteamVR between runs.
 
 ## Visible version label (`21.0.0-dev14+vibe`) and dashboard startup log

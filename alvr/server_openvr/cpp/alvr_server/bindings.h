@@ -124,6 +124,8 @@ struct Settings {
     long long m_intelVaapiQueueDepth;
     long long m_intelVaapiEncodeWaitMs;
     bool m_intelVaapiFallbackNvenc;
+    long long m_intelVaapiCompressionLevel;
+    long long m_intelVaapiAsyncDepth;
     int m_h264Profile;
     bool m_use10bitEncoder;
     double m_encodingGamma;

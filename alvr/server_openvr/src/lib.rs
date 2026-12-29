@@ -177,6 +177,8 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_intelVaapiQueueDepth: video.encoder_config.intel_qsv.queue_depth as i64,
         m_intelVaapiEncodeWaitMs: video.encoder_config.intel_qsv.encode_wait_ms as i64,
         m_intelVaapiFallbackNvenc: video.encoder_config.intel_qsv.fallback_to_nvenc,
+        m_intelVaapiCompressionLevel: video.encoder_config.intel_qsv.compression_level as i64,
+        m_intelVaapiAsyncDepth: video.encoder_config.intel_qsv.async_depth as i64,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
         m_encodingGamma: encoding_gamma,

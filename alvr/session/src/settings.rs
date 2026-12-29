@@ -228,6 +228,20 @@ pub struct IntelQuickSyncConfig {
         help = "If Intel Quick Sync fails to initialize (missing intel-media-driver, unsupported profile, etc.), automatically use NVENC instead. Env ALVR_INTEL_VAAPI_FALLBACK_NVENC=0|1 overrides."
     ))]
     pub fallback_to_nvenc: bool,
+
+    #[schema(strings(
+        display_name = "QSV compression level (speed)",
+        help = "VAAPI compression_level on Intel iHD: 7 = fastest (lowest latency), 1 = higher quality (slower). Env ALVR_INTEL_VAAPI_COMPRESSION overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 7, step = 1)))]
+    pub compression_level: u64,
+
+    #[schema(strings(
+        display_name = "QSV internal parallelism",
+        help = "FFmpeg VAAPI async_depth (1-4): >1 lets Intel QSV pipeline frames internally instead of serializing submit/wait per frame, at ~1 frame pipeline latency per extra unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
+    ))]
+    #[schema(gui(slider(min = 1, max = 4, step = 1)))]
+    pub async_depth: u64,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1936,6 +1950,8 @@ pub fn session_settings_default() -> SettingsDefault {
                     queue_depth: 1,
                     encode_wait_ms: 3,
                     fallback_to_nvenc: true,
+                    compression_level: 7,
+                    async_depth: 2,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

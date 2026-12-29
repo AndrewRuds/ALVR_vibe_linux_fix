@@ -1,9 +1,9 @@
 #include "EncodePipelineIntelVAAPI.h"
 
-#include <ALVR-common/packet_types.h>
 #include "EnvConfig.hpp"
 #include "alvr_server/Logger.h"
 #include "alvr_server/bindings.h"
+#include <ALVR-common/packet_types.h>
 
 #include <algorithm>
 #include <chrono>
@@ -57,7 +57,7 @@ void ensureFfmpegLogBridge() {
 }
 
 std::string avErrorString(int err) {
-    char buf[AV_ERROR_MAX_STRING_SIZE] {};
+    char buf[AV_ERROR_MAX_STRING_SIZE] { };
     av_strerror(err, buf, sizeof(buf));
     return std::string(buf);
 }
@@ -79,20 +79,35 @@ std::string pickIntelNode() {
         }
     }
     throw std::runtime_error(
-        "No Intel DRM render node found (PCI vendor 0x8086). Set ALVR_INTEL_VAAPI_DEVICE explicitly."
+        "No Intel DRM render node found (PCI vendor 0x8086). Set ALVR_INTEL_VAAPI_DEVICE "
+        "explicitly."
     );
 }
 
 uint32_t findHostMemoryType(alvr::VkContext const& ctx, uint32_t typeBits) {
     auto props = ctx.physDev.getMemoryProperties();
-    vk::MemoryPropertyFlags wanted
+    vk::MemoryPropertyFlags coherent
         = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    vk::MemoryPropertyFlags cached = coherent | vk::MemoryPropertyFlagBits::eHostCached;
+
+    // 1. CPU-cacheable coherent system RAM: CPU reads (av_hwframe_transfer_data)
+    //    run at RAM speed. Reading from NVIDIA's DEVICE_LOCAL host-visible BAR
+    //    over PCIe is uncached/WC and can take 100+ ms for a 10 MB NV12 frame.
     for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
         if (!(typeBits & (1u << i))) {
             continue;
         }
-        auto flags = props.memoryTypes[i].propertyFlags;
-        if ((flags & wanted) == wanted && (flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+        if ((props.memoryTypes[i].propertyFlags & cached) == cached) {
+            return i;
+        }
+    }
+    // 2. Any coherent host-visible RAM (even if not marked HOST_CACHED).
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if (!(typeBits & (1u << i))) {
+            continue;
+        }
+        if ((props.memoryTypes[i].propertyFlags & coherent) == coherent
+            && !(props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
             return i;
         }
     }
@@ -100,7 +115,7 @@ uint32_t findHostMemoryType(alvr::VkContext const& ctx, uint32_t typeBits) {
         if (!(typeBits & (1u << i))) {
             continue;
         }
-        if ((props.memoryTypes[i].propertyFlags & wanted) == wanted) {
+        if ((props.memoryTypes[i].propertyFlags & coherent) == coherent) {
             return i;
         }
     }
@@ -148,10 +163,17 @@ alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
     m_encodeWaitMs = static_cast<uint32_t>(
         std::max(0LL, envInt("ALVR_INTEL_VAAPI_WAIT_MS", settings->m_intelVaapiEncodeWaitMs))
     );
+    m_compressionLevel = static_cast<int>(std::clamp(
+        envInt("ALVR_INTEL_VAAPI_COMPRESSION", settings->m_intelVaapiCompressionLevel), 0LL, 7LL
+    ));
+    m_asyncDepth = static_cast<int>(std::clamp(
+        envInt("ALVR_INTEL_VAAPI_ASYNC_DEPTH", settings->m_intelVaapiAsyncDepth), 1LL, 4LL
+    ));
 
     auto params = GetDynamicEncoderParams();
-    int64_t initialBitrate
-        = (params.updated && params.bitrate_bps > 0) ? int64_t(params.bitrate_bps) : int64_t(100'000'000);
+    int64_t initialBitrate = (params.updated && params.bitrate_bps > 0)
+        ? int64_t(params.bitrate_bps)
+        : int64_t(100'000'000);
     m_requestedBitrate.store(initialBitrate);
     m_requestedFramerateMilli.store(uint64_t(m_refreshRate) * 1000);
     m_bitrateDirty.store(false);
@@ -173,8 +195,7 @@ alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
         lock.unlock();
         try {
             m_thread.join();
-        } catch (...) {
-        }
+        } catch (...) { }
         m_threadStarted = false;
         destroyVulkan();
         throw std::runtime_error("Intel VAAPI init failed: " + err);
@@ -265,7 +286,7 @@ void alvr::EncodePipelineIntelVAAPI::initVulkan(const render::Output& output) {
         },
         .layout = m_pipeLayout,
     };
-    auto [pipeRes, createdPipe] = dev.createComputePipelines({}, pipeCI);
+    auto [pipeRes, createdPipe] = dev.createComputePipelines({ }, pipeCI);
     if (pipeRes != vk::Result::eSuccess) {
         throw std::runtime_error("failed to create NV12 readback compute pipeline");
     }
@@ -285,7 +306,7 @@ void alvr::EncodePipelineIntelVAAPI::initVulkan(const render::Output& output) {
     auto cmdBufs = dev.allocateCommandBuffers(cmdAllocCI);
     m_cmdBuf = cmdBufs[0];
 
-    vk::FenceCreateInfo fenceCI {};
+    vk::FenceCreateInfo fenceCI { };
     m_fence = dev.createFence(fenceCI);
 
     uint32_t const slotCount = std::clamp<uint32_t>(m_queueDepth + 2u, 3u, 6u);
@@ -464,7 +485,7 @@ void alvr::EncodePipelineIntelVAAPI::runNv12Pass(size_t slotIdx) {
     m_cmdBuf.pipelineBarrier(
         vk::PipelineStageFlagBits::eComputeShader,
         vk::PipelineStageFlagBits::eComputeShader,
-        vk::DependencyFlags {},
+        vk::DependencyFlags { },
         0,
         nullptr,
         0,
@@ -476,7 +497,7 @@ void alvr::EncodePipelineIntelVAAPI::runNv12Pass(size_t slotIdx) {
     m_cmdBuf.bindPipeline(vk::PipelineBindPoint::eCompute, m_nv12Pipe);
     m_cmdBuf.pushConstants(m_pipeLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
     m_cmdBuf.bindDescriptorSets(
-        vk::PipelineBindPoint::eCompute, m_pipeLayout, 0, m_descSets.at(slotIdx), {}
+        vk::PipelineBindPoint::eCompute, m_pipeLayout, 0, m_descSets.at(slotIdx), { }
     );
 
     uint32_t groupsX = (m_strideBytes / 4u + 7u) / 8u;
@@ -495,7 +516,7 @@ void alvr::EncodePipelineIntelVAAPI::runNv12Pass(size_t slotIdx) {
     m_cmdBuf.pipelineBarrier(
         vk::PipelineStageFlagBits::eComputeShader,
         vk::PipelineStageFlagBits::eHost,
-        vk::DependencyFlags {},
+        vk::DependencyFlags { },
         0,
         nullptr,
         1,
@@ -519,36 +540,62 @@ void alvr::EncodePipelineIntelVAAPI::runNv12Pass(size_t slotIdx) {
 }
 
 void alvr::EncodePipelineIntelVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) {
+    maybeLogStats();
+
+    // Carry over any IDR that got dropped while slots were full.
+    if (m_idrPending.exchange(false)) {
+        idr = true;
+    }
+
     int slotIdx = -1;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_exit || m_freeSlots.empty()) {
+            if (idr) {
+                m_idrPending.store(true);
+            }
             m_lastPushDropped = true;
-            m_backpressureDrops++;
+            m_backpressureDrops.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         slotIdx = m_freeSlots.back();
         m_freeSlots.pop_back();
     }
 
+    auto const tNv0 = std::chrono::steady_clock::now();
     try {
         runNv12Pass(size_t(slotIdx));
     } catch (...) {
+        if (idr) {
+            m_idrPending.store(true);
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_freeSlots.push_back(slotIdx);
         m_lastPushDropped = true;
         throw;
     }
+    m_statNv12Us.fetch_add(
+        uint64_t(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tNv0
+            )
+                .count()
+        ),
+        std::memory_order_relaxed
+    );
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_jobs.push_back(Job { slotIdx, targetTimestampNs, idr });
         while (m_jobs.size() > m_queueDepth) {
-            // Drop the oldest UNENCODED job. Never drop already-encoded packets,
-            // since dropping a P-frame corrupts the reference chain until IDR.
+            // Drop the oldest UNENCODED job (safe for P-frames), but never lose
+            // its IDR request: preserve IDR on the next frame that encodes.
+            if (m_jobs.front().idr) {
+                m_idrPending.store(true);
+            }
             m_freeSlots.push_back(m_jobs.front().slot);
             m_jobs.pop_front();
-            m_queueDrops++;
+            m_queueDropsAtomic.fetch_add(1, std::memory_order_relaxed);
         }
         m_lastPushDropped = false;
         m_cv.notify_all();
@@ -593,9 +640,7 @@ void alvr::EncodePipelineIntelVAAPI::SetParams(FfiDynamicEncoderParams params) {
     m_bitrateDirty.store(true);
 }
 
-std::string alvr::EncodePipelineIntelVAAPI::findIntelRenderNode() const {
-    return pickIntelNode();
-}
+std::string alvr::EncodePipelineIntelVAAPI::findIntelRenderNode() const { return pickIntelNode(); }
 
 void alvr::EncodePipelineIntelVAAPI::threadMain() {
     try {
@@ -605,10 +650,6 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
             m_initState = 1;
             m_cv.notify_all();
         }
-        uint64_t vaErrors = 0;
-        uint64_t lastErrReportCount = 0;
-        auto lastErrLog = std::chrono::steady_clock::now();
-
         while (true) {
             Job job { -1, 0, false };
             {
@@ -627,25 +668,41 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
                 float fr = frMilli > 0 ? frMilli / 1000.f : float(m_refreshRate);
                 m_vaCtx->bit_rate = br;
                 m_vaCtx->framerate = AVRational { int(fr * 1000), 1000 };
-                m_vaCtx->rc_buffer_size = int64_t(double(br) / double(fr));
+                m_vaCtx->rc_buffer_size = br / 2;
                 m_vaCtx->rc_max_rate = br;
             }
 
-            bool slotReleased = false;
+            maybeLogStats();
+
+            auto const tUp0 = std::chrono::steady_clock::now();
             av_frame_unref(m_vaFrame);
             int err = av_hwframe_get_buffer(m_vaCtx->hw_frames_ctx, m_vaFrame, 0);
             if (err >= 0) {
                 err = av_hwframe_transfer_data(m_vaFrame, m_slots[size_t(job.slot)].hostFrame, 0);
             }
+            auto const tUp1 = std::chrono::steady_clock::now();
+
+            // Sample NV12 luma bytes to confirm the GPU bridge wrote real pixels.
+            {
+                auto const* yp = static_cast<const uint8_t*>(m_slots[size_t(job.slot)].mapped);
+                uint32_t const step = std::max<uint32_t>(1u, (m_strideBytes * m_height) / 256u);
+                uint64_t sum = 0, cnt = 0;
+                for (uint32_t off = 0; off < m_strideBytes * m_height; off += step) {
+                    sum += yp[off];
+                    cnt++;
+                }
+                m_statYsum.fetch_add(sum, std::memory_order_relaxed);
+                m_statYcount.fetch_add(cnt, std::memory_order_relaxed);
+            }
+
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_freeSlots.push_back(job.slot);
-                slotReleased = true;
                 m_cv.notify_all();
             }
 
             if (err < 0) {
-                vaErrors++;
+                m_statVaErrors.fetch_add(1, std::memory_order_relaxed);
             } else {
                 m_vaFrame->pts = int64_t(job.pts);
                 m_vaFrame->pict_type = job.idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -660,7 +717,7 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
                     while (true) {
                         AVPacket* pkt = av_packet_alloc();
                         if (!pkt) {
-                            vaErrors++;
+                            m_statVaErrors.fetch_add(1, std::memory_order_relaxed);
                             break;
                         }
                         int r = avcodec_receive_packet(m_vaCtx, pkt);
@@ -674,31 +731,30 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
                         out.idr = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
                         av_packet_free(&pkt);
                         if (!out.bytes.empty()) {
+                            m_statPacketsOut.fetch_add(1, std::memory_order_relaxed);
                             std::lock_guard<std::mutex> lock(m_mutex);
                             m_outPackets.push_back(std::move(out));
                             m_cv.notify_all();
                         }
                     }
                 } else {
-                    vaErrors++;
+                    m_statVaErrors.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-
-            if (!slotReleased) {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_freeSlots.push_back(job.slot);
-                m_cv.notify_all();
-            }
-
-            auto now = std::chrono::steady_clock::now();
-            if (vaErrors != lastErrReportCount && now - lastErrLog >= std::chrono::seconds(5)) {
-                Warn(
-                    "Intel VAAPI: %llu frame upload/encode errors in window\n",
-                    (unsigned long long)(vaErrors - lastErrReportCount)
-                );
-                lastErrReportCount = vaErrors;
-                lastErrLog = now;
-            }
+            m_statJobsDone.fetch_add(1, std::memory_order_relaxed);
+            m_statUploadUs.fetch_add(
+                uint64_t(
+                    std::chrono::duration_cast<std::chrono::microseconds>(tUp1 - tUp0).count()
+                ),
+                std::memory_order_relaxed
+            );
+            auto const tEnc1 = std::chrono::steady_clock::now();
+            m_statEncodeUs.fetch_add(
+                uint64_t(
+                    std::chrono::duration_cast<std::chrono::microseconds>(tEnc1 - tUp1).count()
+                ),
+                std::memory_order_relaxed
+            );
         }
     } catch (std::exception const& e) {
         {
@@ -753,7 +809,8 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
         std::snprintf(
             line,
             sizeof(line),
-            "=== INTEL VAAPI OPEN node=%s vendor=%s kernel_driver=%s LIBVA_DRIVER_NAME_env=%s forcing_driver=%s ===",
+            "=== INTEL VAAPI OPEN node=%s vendor=%s kernel_driver=%s LIBVA_DRIVER_NAME_env=%s "
+            "forcing_driver=%s ===",
             m_intelDevicePath.c_str(),
             vendor.c_str(),
             kernelDriver.c_str(),
@@ -765,7 +822,8 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
     }
     if (vendor != "0x8086") {
         Warn(
-            "Intel QSV: node %s reports PCI vendor %s (expected Intel 0x8086)! Override with ALVR_INTEL_VAAPI_DEVICE.",
+            "Intel QSV: node %s reports PCI vendor %s (expected Intel 0x8086)! Override with "
+            "ALVR_INTEL_VAAPI_DEVICE.",
             m_intelDevicePath.c_str(),
             vendor.c_str()
         );
@@ -802,8 +860,11 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
         }
         char line[1024];
         std::snprintf(
-            line, sizeof(line), "=== INTEL VAAPI OPENED OK device=%s vendor_string=%s ===",
-            m_intelDevicePath.c_str(), vendorStr.c_str()
+            line,
+            sizeof(line),
+            "=== INTEL VAAPI OPENED OK device=%s vendor_string=%s ===",
+            m_intelDevicePath.c_str(),
+            vendorStr.c_str()
         );
         Warn("%s", line);
         alvr::appendBuildStampFile(line);
@@ -818,7 +879,11 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
     fctx->sw_format = AV_PIX_FMT_NV12;
     fctx->width = int(m_width);
     fctx->height = int(m_height);
-    fctx->initial_pool_size = 4;
+    // Dynamic pool (0 = unlimited on-demand growth): FFmpeg's hw_base_encode
+    // keeps input surfaces alive in the DPB as long as a frame is referenced
+    // for P-frame prediction. A small fixed pool (e.g. 4) exhausts immediately,
+    // failing av_hwframe_get_buffer with ENOMEM and starving the encoder.
+    fctx->initial_pool_size = 0;
     err = av_hwframe_ctx_init(m_vaFramesPool);
     if (err < 0) {
         throw std::runtime_error("av_hwframe_ctx_init VAAPI failed");
@@ -856,17 +921,40 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
         m_vaCtx->profile = AV_PROFILE_HEVC_MAIN;
     }
 
-    av_opt_set(m_vaCtx->priv_data, "rc_mode", "CBR", 0);
-    av_opt_set_int(m_vaCtx->priv_data, "async_depth", 1, 0);
+    av_opt_set_int(m_vaCtx->priv_data, "compression_level", m_compressionLevel, 0);
+    m_vaCtx->compression_level = m_compressionLevel;
+
+    const char* rcModeEnv = std::getenv("ALVR_INTEL_VAAPI_RC_MODE");
+    std::string rcMode = (rcModeEnv != nullptr && *rcModeEnv != '\0') ? rcModeEnv : "CBR";
+    av_opt_set(m_vaCtx->priv_data, "rc_mode", rcMode.c_str(), 0);
+    av_opt_set_int(m_vaCtx->priv_data, "async_depth", m_asyncDepth, 0);
+    if (rcMode == "CQP") {
+        int qp = int(std::clamp(envInt("ALVR_INTEL_VAAPI_QP", 24), 1LL, 51LL));
+        m_vaCtx->global_quality = qp;
+        av_opt_set_int(m_vaCtx->priv_data, "qp", qp, 0);
+    }
+    m_vaCtx->refs = 1;
+
+    {
+        char cfgLine[512];
+        std::snprintf(
+            cfgLine,
+            sizeof(cfgLine),
+            "=== INTEL QSV CONFIG compression_level=%d async_depth=%d rc_mode=%s ===",
+            m_compressionLevel,
+            m_asyncDepth,
+            rcMode.c_str()
+        );
+        Warn("%s", cfgLine);
+        alvr::appendBuildStampFile(cfgLine);
+    }
 
     int64_t br = m_requestedBitrate.load();
-    float fr = float(m_requestedFramerateMilli.load()) / 1000.f;
-    if (fr <= 0) {
-        fr = float(m_refreshRate);
-    }
     m_vaCtx->bit_rate = br;
     m_vaCtx->rc_max_rate = br;
-    m_vaCtx->rc_buffer_size = int64_t(double(br) / double(fr));
+    // ~500 ms VBV buffer. A 1-frame VBV (br/framerate) starves Intel CBR rate
+    // control and stalls throughput; ~500 ms still bounds latency bursts.
+    m_vaCtx->rc_buffer_size = br / 2;
 
     err = avcodec_open2(m_vaCtx, codec, nullptr);
     if (err < 0) {
@@ -887,6 +975,60 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
         m_width,
         m_height,
         m_intelDevicePath.c_str()
+    );
+    Warn("%s", line);
+    alvr::appendBuildStampFile(line);
+}
+
+void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
+    std::lock_guard<std::mutex> guard(m_statsLogMutex);
+    auto const now = std::chrono::steady_clock::now();
+    double elapsedS = m_lastStatsLog.time_since_epoch().count() == 0
+        ? 5.0
+        : std::chrono::duration<double>(now - m_lastStatsLog).count();
+    if (m_lastStatsLog.time_since_epoch().count() != 0 && elapsedS < 5.0) {
+        return;
+    }
+    m_lastStatsLog = now;
+
+    uint64_t const jobs = m_statJobsDone.exchange(0, std::memory_order_relaxed);
+    uint64_t const pkts = m_statPacketsOut.exchange(0, std::memory_order_relaxed);
+    uint64_t const nv12Us = m_statNv12Us.exchange(0, std::memory_order_relaxed);
+    uint64_t const uploadUs = m_statUploadUs.exchange(0, std::memory_order_relaxed);
+    uint64_t const encUs = m_statEncodeUs.exchange(0, std::memory_order_relaxed);
+    uint64_t const errs = m_statVaErrors.exchange(0, std::memory_order_relaxed);
+    uint64_t const slotStarved = m_backpressureDrops.exchange(0, std::memory_order_relaxed);
+    uint64_t const queueDrops = m_queueDropsAtomic.exchange(0, std::memory_order_relaxed);
+    uint64_t const ysum = m_statYsum.exchange(0, std::memory_order_relaxed);
+    uint64_t const ycnt = m_statYcount.exchange(0, std::memory_order_relaxed);
+
+    if (jobs == 0 && pkts == 0 && slotStarved == 0 && queueDrops == 0) {
+        return;
+    }
+
+    double const fps = double(jobs) / std::max(0.001, elapsedS);
+    double const pktFps = double(pkts) / std::max(0.001, elapsedS);
+    double const nv12Ms = jobs ? (double(nv12Us) / double(jobs)) / 1000.0 : 0.0;
+    double const upMs = jobs ? (double(uploadUs) / double(jobs)) / 1000.0 : 0.0;
+    double const encMs = jobs ? (double(encUs) / double(jobs)) / 1000.0 : 0.0;
+    double const yMean = ycnt ? double(ysum) / double(ycnt) : -1.0;
+
+    char line[768];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "=== INTEL QSV STATS thread_fps=%.1f packet_fps=%.1f nv12_ms=%.2f upload_ms=%.2f "
+        "encode_ms=%.2f "
+        "drops_slot_starved=%llu drops_queue_unencoded=%llu errors=%llu y_mean=%.1f ===",
+        fps,
+        pktFps,
+        nv12Ms,
+        upMs,
+        encMs,
+        (unsigned long long)slotStarved,
+        (unsigned long long)queueDrops,
+        (unsigned long long)errs,
+        yMean
     );
     Warn("%s", line);
     alvr::appendBuildStampFile(line);

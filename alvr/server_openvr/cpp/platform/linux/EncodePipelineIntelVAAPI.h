@@ -4,6 +4,7 @@
 #include "Renderer.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -80,6 +81,24 @@ private:
     int m_refreshRate = 90;
     uint32_t m_queueDepth = 1;
     uint32_t m_encodeWaitMs = 3;
+    int m_compressionLevel = 7;
+    int m_asyncDepth = 2;
+    std::atomic<bool> m_idrPending { false };
+
+    // Atomic stats counters for 5-second telemetry line.
+    std::atomic<uint64_t> m_statJobsDone { 0 };
+    std::atomic<uint64_t> m_statPacketsOut { 0 };
+    std::atomic<uint64_t> m_statNv12Us { 0 };
+    std::atomic<uint64_t> m_statUploadUs { 0 };
+    std::atomic<uint64_t> m_statEncodeUs { 0 };
+    std::atomic<uint64_t> m_statVaErrors { 0 };
+    std::atomic<uint64_t> m_statYsum { 0 };
+    std::atomic<uint64_t> m_statYcount { 0 };
+    std::atomic<uint64_t> m_queueDropsAtomic { 0 };
+    std::atomic<uint64_t> m_backpressureDrops { 0 };
+    std::mutex m_statsLogMutex;
+    std::chrono::steady_clock::time_point m_lastStatsLog { };
+    void maybeLogStats();
 
     // Vulkan NV12 conversion on NVIDIA, touched only on the caller thread.
     vk::CommandPool m_cmdPool;
@@ -104,8 +123,6 @@ private:
     bool m_exit = false;
     bool m_threadStarted = false;
     bool m_lastPushDropped = false;
-    uint64_t m_queueDrops = 0;
-    uint64_t m_backpressureDrops = 0;
 
     std::thread m_thread;
     int m_initState = 0; // 0 = initializing, 1 = ready, 2 = failed
