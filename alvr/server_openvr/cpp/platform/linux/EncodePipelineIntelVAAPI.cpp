@@ -176,7 +176,6 @@ alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
         : int64_t(100'000'000);
     m_requestedBitrate.store(initialBitrate);
     m_requestedFramerateMilli.store(uint64_t(m_refreshRate) * 1000);
-    m_bitrateDirty.store(false);
 
     try {
         initVulkan(output);
@@ -618,6 +617,18 @@ bool alvr::EncodePipelineIntelVAAPI::GetEncoded(FramePacket& packet) {
         return false;
     }
 
+    if (m_outPackets.size() > 1) {
+        // Latency ratchet guard: if packets ever backed up, send the freshest one
+        // instead of staying permanently behind, and schedule an IDR so any skipped
+        // P-frames don't break the client's reference chain.
+        uint64_t const skipped = m_outPackets.size() - 1;
+        while (m_outPackets.size() > 1) {
+            m_outPackets.pop_front();
+        }
+        m_staleOutDrops.fetch_add(skipped, std::memory_order_relaxed);
+        m_idrPending.store(true);
+    }
+
     auto out = std::move(m_outPackets.front());
     m_outPackets.pop_front();
     m_currentData = std::move(out.bytes);
@@ -634,10 +645,25 @@ void alvr::EncodePipelineIntelVAAPI::SetParams(FfiDynamicEncoderParams params) {
     if (!params.updated || params.bitrate_bps <= 0) {
         return;
     }
+    int64_t const openedBr = m_openedBitrate.load();
     m_requestedBitrate.store(int64_t(params.bitrate_bps));
     float fr = params.framerate > 0 ? params.framerate : float(m_refreshRate);
     m_requestedFramerateMilli.store(uint64_t(fr * 1000));
-    m_bitrateDirty.store(true);
+
+    // FFmpeg's VAAPI encoders pass VAEncMiscParameterTypeRateControl only as a
+    // global init parameter: changing AVCodecContext::bit_rate after avcodec_open2
+    // does NOT update Intel HW rate control. Warn once if target drifts far away.
+    if (!m_bitrateWarned.load() && openedBr > 0
+        && std::llabs(int64_t(params.bitrate_bps) - openedBr) > openedBr / 4) {
+        m_bitrateWarned.store(true);
+        Warn(
+            "Intel QSV: target bitrate changed to %llu Mbps from %llu Mbps at open, but FFmpeg "
+            "VAAPI ignores runtime bitrate changes. Set Video -> Bitrate mode to Constant for "
+            "stable network latency.\n",
+            (unsigned long long)(int64_t(params.bitrate_bps) / 1000000),
+            (unsigned long long)(openedBr / 1000000)
+        );
+    }
 }
 
 std::string alvr::EncodePipelineIntelVAAPI::findIntelRenderNode() const { return pickIntelNode(); }
@@ -662,15 +688,8 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
                 m_jobs.pop_front();
             }
 
-            if (m_bitrateDirty.exchange(false)) {
-                int64_t br = m_requestedBitrate.load();
-                float frMilli = float(m_requestedFramerateMilli.load());
-                float fr = frMilli > 0 ? frMilli / 1000.f : float(m_refreshRate);
-                m_vaCtx->bit_rate = br;
-                m_vaCtx->framerate = AVRational { int(fr * 1000), 1000 };
-                m_vaCtx->rc_buffer_size = br / 2;
-                m_vaCtx->rc_max_rate = br;
-            }
+            // Note: runtime bitrate changes are intentionally not applied to
+            // m_vaCtx after avcodec_open2 (FFmpeg VAAPI ignores them).
 
             maybeLogStats();
 
@@ -950,6 +969,7 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
     }
 
     int64_t br = m_requestedBitrate.load();
+    m_openedBitrate.store(br);
     m_vaCtx->bit_rate = br;
     m_vaCtx->rc_max_rate = br;
     // ~500 ms VBV buffer. A 1-frame VBV (br/framerate) starves Intel CBR rate
@@ -999,10 +1019,11 @@ void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
     uint64_t const errs = m_statVaErrors.exchange(0, std::memory_order_relaxed);
     uint64_t const slotStarved = m_backpressureDrops.exchange(0, std::memory_order_relaxed);
     uint64_t const queueDrops = m_queueDropsAtomic.exchange(0, std::memory_order_relaxed);
+    uint64_t const staleOut = m_staleOutDrops.exchange(0, std::memory_order_relaxed);
     uint64_t const ysum = m_statYsum.exchange(0, std::memory_order_relaxed);
     uint64_t const ycnt = m_statYcount.exchange(0, std::memory_order_relaxed);
 
-    if (jobs == 0 && pkts == 0 && slotStarved == 0 && queueDrops == 0) {
+    if (jobs == 0 && pkts == 0 && slotStarved == 0 && queueDrops == 0 && staleOut == 0) {
         return;
     }
 
@@ -1018,8 +1039,8 @@ void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
         line,
         sizeof(line),
         "=== INTEL QSV STATS thread_fps=%.1f packet_fps=%.1f nv12_ms=%.2f upload_ms=%.2f "
-        "encode_ms=%.2f "
-        "drops_slot_starved=%llu drops_queue_unencoded=%llu errors=%llu y_mean=%.1f ===",
+        "encode_ms=%.2f drops_slot_starved=%llu drops_queue_unencoded=%llu "
+        "drops_stale_packet=%llu errors=%llu y_mean=%.1f ===",
         fps,
         pktFps,
         nv12Ms,
@@ -1027,6 +1048,7 @@ void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
         encMs,
         (unsigned long long)slotStarved,
         (unsigned long long)queueDrops,
+        (unsigned long long)staleOut,
         (unsigned long long)errs,
         yMean
     );

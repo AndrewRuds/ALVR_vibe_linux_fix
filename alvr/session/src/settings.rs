@@ -218,7 +218,7 @@ pub struct IntelQuickSyncConfig {
 
     #[schema(strings(
         display_name = "Packet wait timeout (ms)",
-        help = "Max time per frame to wait for a finished VAAPI packet before sending none that tick. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
+        help = "How long to wait for the current frame's finished VAAPI packet (upload ~4ms + HW encode sync). ~12ms recommended with async_depth=1. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 20, step = 1)))]
     pub encode_wait_ms: u64,
@@ -238,7 +238,7 @@ pub struct IntelQuickSyncConfig {
 
     #[schema(strings(
         display_name = "QSV internal parallelism",
-        help = "FFmpeg VAAPI async_depth (1-4): >1 lets Intel QSV pipeline frames internally instead of serializing submit/wait per frame, at ~1 frame pipeline latency per extra unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
+        help = "FFmpeg VAAPI async_depth (1-4): 1 = encode the exact frame pushed this tick (lowest latency). 2+ adds ~1 extra frame of pipeline latency per unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
     ))]
     #[schema(gui(slider(min = 1, max = 4, step = 1)))]
     pub async_depth: u64,
@@ -1948,10 +1948,10 @@ pub fn session_settings_default() -> SettingsDefault {
                 intel_qsv: IntelQuickSyncConfigDefault {
                     gui_collapsed: true,
                     queue_depth: 1,
-                    encode_wait_ms: 3,
+                    encode_wait_ms: 12,
                     fallback_to_nvenc: true,
                     compression_level: 7,
-                    async_depth: 2,
+                    async_depth: 1,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

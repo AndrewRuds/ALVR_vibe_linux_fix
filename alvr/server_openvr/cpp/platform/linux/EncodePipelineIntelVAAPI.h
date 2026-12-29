@@ -80,10 +80,11 @@ private:
     int m_h264Profile = 0;
     int m_refreshRate = 90;
     uint32_t m_queueDepth = 1;
-    uint32_t m_encodeWaitMs = 3;
+    uint32_t m_encodeWaitMs = 12;
     int m_compressionLevel = 7;
-    int m_asyncDepth = 2;
+    int m_asyncDepth = 1;
     std::atomic<bool> m_idrPending { false };
+    std::atomic<uint64_t> m_staleOutDrops { 0 };
 
     // Atomic stats counters for 5-second telemetry line.
     std::atomic<uint64_t> m_statJobsDone { 0 };
@@ -137,8 +138,9 @@ private:
     std::vector<uint8_t> m_currentData;
 
     std::atomic<int64_t> m_requestedBitrate { 0 };
+    std::atomic<int64_t> m_openedBitrate { 0 };
     std::atomic<uint64_t> m_requestedFramerateMilli { 90000 };
-    std::atomic<bool> m_bitrateDirty { false };
+    std::atomic<bool> m_bitrateWarned { false };
 
     void initVulkan(const render::Output& output);
     void destroyVulkan();
