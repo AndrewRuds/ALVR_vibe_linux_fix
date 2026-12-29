@@ -352,13 +352,19 @@ fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> 
     }
 
     if post.post0.z > 0.0 {
+        // Multiplicative mod-based grain (user's shader, without the center debug line):
+        // post.post0.z = strength (e.g. 50 -> +/-0.25 modulation).
         let guv = frag_pos.xy / max(post.post1.zw, vec2f(1.0));
-        let n = fract(sin(dot(guv, vec2f(12.9898, 78.233)) * 2.0 + post.post2.y) * 43758.5453);
-        var mult = 2.5;
+        var tPhase = 7.3;
         if post.post0.w > 0.5 {
-            mult = sin(post.post2.x) + 2.5;
+            tPhase = (post.post2.x * 10.0) % 64.0;
         }
-        color = clamp(color + vec3f((n - 0.5) * (post.post0.z * mult)), vec3f(0.0), vec3f(1.0));
+        let x = (guv.x + 4.0) * (guv.y + 4.0) * tPhase;
+        let m13 = x % 13.0;
+        let m123 = x % 123.0;
+        let g = ((m13 + 1.0) * (m123 + 1.0)) % 0.01 - 0.005;
+        let factor = 1.0 - g * post.post0.z;
+        color = clamp(color * vec3f(factor), vec3f(0.0), vec3f(1.0));
     }
 
     return vec4f(color, alpha);

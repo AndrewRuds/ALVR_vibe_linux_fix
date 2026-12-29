@@ -10,8 +10,9 @@ layout (binding = 0) uniform sampler2D leftTex;
 layout (binding = 1) uniform sampler2D rightTex;
 layout (binding = 2, rgba8) uniform image2D outImg;
 
-// 120 bytes, inside the 128 every device guarantees. Field offsets must match
-// render::ComposeParams.
+// 128 bytes (the guaranteed Vulkan max push constant size). Field offsets must match
+// render::ComposeParams. targetW/targetH are the explicit stereo target region size so
+// outImg's backing texture allocation size never changes compose's coordinate system.
 layout (push_constant) uniform Layer {
     // Source-from-destination view rotation (R_layer^T * R_first), columns of
     // a mat3 padded to vec4. Applied to each output pixel's view ray so a
@@ -28,13 +29,16 @@ layout (push_constant) uniform Layer {
     vec4 tansR;
     uint first;
     uint warp;
+    uint targetW;
+    uint targetH;
 } pc;
 
 void main()
 {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(outImg);
-    if (pos.x >= size.x || pos.y >= size.y) {
+    ivec2 size = ivec2(int(pc.targetW), int(pc.targetH));
+    ivec2 imgSize = imageSize(outImg);
+    if (pos.x >= size.x || pos.y >= size.y || pos.x >= imgSize.x || pos.y >= imgSize.y) {
         return;
     }
 

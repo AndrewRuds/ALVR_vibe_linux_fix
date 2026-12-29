@@ -862,7 +862,7 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Film grain (post-decode, 0 = off)",
-        help = "Film grain applied on the headset AFTER decode (zero stream bitrate cost, not compressed by encoder!). 0 disables."
+        help = "Multiplicative film grain applied on headset AFTER decode (zero stream bitrate cost). 0 = off, 50 = classic strength (±0.25 modulation, Shadertoy formula)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]

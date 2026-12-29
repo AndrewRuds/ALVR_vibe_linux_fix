@@ -539,18 +539,11 @@ Renderer::Renderer(
 ) {
     outExtent = createInfo.outputExtent;
     m_stagingCount = static_cast<u32>(std::min<size_t>(pipeCIs.size(), StagingImgCount));
-    m_stagingExtent = vk::Extent2D {
-        .width = createInfo.inputEyeExtent.width * 2,
-        .height = createInfo.inputEyeExtent.height,
-    };
     m_pipeFullOut.clear();
     m_pipeDynamicDims.clear();
     for (auto const& ci : pipeCIs) {
         m_pipeFullOut.push_back(ci.fullOutIntermediate);
         m_pipeDynamicDims.push_back(ci.usesDynamicDims);
-        if (ci.fullOutIntermediate) {
-            m_stagingExtent = createInfo.outputExtent;
-        }
     }
 
     createInputs(vkCtx, createInfo);
@@ -917,6 +910,8 @@ void Renderer::render(
 
             ComposeParams params = layer.params;
             params.first = i == 0 ? 1 : 0;
+            params.targetW = target.width;
+            params.targetH = target.height;
             cmdBuf.pushConstants(
                 composePipeLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params
             );
@@ -1135,15 +1130,24 @@ void Renderer::createInputs(VkContext const& vkCtx, RendererCreateInfo& createIn
     // Everything downstream is UNORM regardless of the input format: the
     // copy moves raw bytes, the shaders imageStore through rgba8, and the
     // encoder consumes raw bytes with no notion of sRGB.
-    auto stagingImgCI = inputImgCI;
-    stagingImgCI.flags = {};
-    stagingImgCI.format = unormFormat;
-    stagingImgCI.extent.width = m_stagingExtent.width;
-    stagingImgCI.extent.height = m_stagingExtent.height;
-    stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
-        | vk::ImageUsageFlagBits::eStorage;
-
-    for (u32 i = 0; i < m_stagingCount; ++i) {
+    // stagingImgs[0] is always stageOut (input eye copy / compose output), so it MUST
+    // be allocated at exact input stereo extent regardless of encode resolution.
+    // Index 1 holds EASU's intermediate at outExtent when a fullOut pipe exists.
+    bool const anyFullOut = std::any_of(
+        m_pipeFullOut.begin(), m_pipeFullOut.end(), [](bool b) { return b; }
+    );
+    for (u32 i = 0; i < StagingImgCount; ++i) {
+        auto stagingImgCI = inputImgCI;
+        stagingImgCI.flags = {};
+        stagingImgCI.format = unormFormat;
+        stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
+            | vk::ImageUsageFlagBits::eStorage;
+        stagingImgCI.extent.width = (i == 1 && anyFullOut)
+            ? createInfo.outputExtent.width
+            : eyeExtent.width * 2;
+        stagingImgCI.extent.height = (i == 1 && anyFullOut)
+            ? createInfo.outputExtent.height
+            : eyeExtent.height;
         stagingImgs[i] = createImage(vkCtx, stagingImgCI);
     }
 }
@@ -1161,14 +1165,6 @@ void Renderer::replaceInputs(VkContext const& ctx, RendererCreateInfo& createInf
         img.destroy(ctx);
         img = {};
     }
-
-    bool const anyFullOut = std::any_of(
-        m_pipeFullOut.begin(), m_pipeFullOut.end(), [](bool b) { return b; }
-    );
-    m_stagingExtent = anyFullOut
-        ? outExtent
-        : vk::Extent2D { .width = createInfo.inputEyeExtent.width * 2,
-                         .height = createInfo.inputEyeExtent.height };
 
     createInputs(ctx, createInfo);
 }

@@ -141,11 +141,14 @@ struct ComposeParams {
     float tansR[4] = {};
     u32 first = 0;
     u32 warp = 0;
+    u32 targetW = 0; // explicit output region size (inStereoExtent), not staging image size
+    u32 targetH = 0;
 };
-static_assert(sizeof(ComposeParams) == 120);
+static_assert(sizeof(ComposeParams) == 128);
 static_assert(offsetof(ComposeParams, boundsL) == 48);
 static_assert(offsetof(ComposeParams, tansL) == 80);
 static_assert(offsetof(ComposeParams, first) == 112);
+static_assert(offsetof(ComposeParams, targetW) == 120);
 
 // One SteamVR layer to compose. left/right null means the renderer's own
 // input images at the indices passed to render() (the first layer's set).
@@ -190,7 +193,6 @@ private:
     uint32_t m_grainFrame = 0;
     vk::Extent2D eyeExtent;
     vk::Extent2D outExtent;
-    vk::Extent2D m_stagingExtent { 0, 0 };
     std::vector<bool> m_pipeFullOut;
     std::vector<bool> m_pipeDynamicDims;
 

@@ -365,8 +365,8 @@ impl StreamContext {
                 ClientUpscalerMode::Cas => (ce.sharpness as f32) / 100.0,
                 ClientUpscalerMode::Off => 0.0,
             };
-            // Post-decode grain: zero stream bitrate cost. Map 0-100 -> 0..0.08 base amplitude.
-            p.grain_amount = (ce.film_grain as f32 / 100.0) * 0.08;
+            // Post-decode multiplicative grain strength (0 = off; 50 = Shadertoy strength 50).
+            p.grain_amount = ce.film_grain as f32;
             p.grain_animate = ce.film_grain_animate;
         }
 
