@@ -359,15 +359,21 @@ impl StreamContext {
                 ClientUpscalerMode::Off => 0,
                 ClientUpscalerMode::Sgsr => 1,
                 ClientUpscalerMode::Cas => 2,
+                ClientUpscalerMode::Fsr1 => 3,
             };
             p.upscaler_sharpness = match ce.upscaler {
                 ClientUpscalerMode::Sgsr => (ce.sharpness as f32) * 0.04,
                 ClientUpscalerMode::Cas => (ce.sharpness as f32) / 100.0,
+                ClientUpscalerMode::Fsr1 => ce.sharpness as f32,
                 ClientUpscalerMode::Off => 0.0,
             };
-            // Post-decode multiplicative grain strength (0 = off; 50 = Shadertoy strength 50).
+            // Post-decode multiplicative grain strength (0 = off; direct Shadertoy strength).
             p.grain_amount = ce.film_grain as f32;
             p.grain_animate = ce.film_grain_animate;
+            // Big dark-biased grain clumps: map 0-100 -> bigStrength 0.0-0.15 (20 = 0.03).
+            p.big_grain_size = ce.big_grain_size as f32;
+            p.big_grain_strength = (ce.big_grain_strength as f32) * 0.0015;
+            p.big_grain_speed = ce.big_grain_speed as f32;
         }
 
         // On runtimes without Meta's XR_FB_composition_layer_settings (Pico, etc.), apply

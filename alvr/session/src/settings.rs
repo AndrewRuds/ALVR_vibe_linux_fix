@@ -841,6 +841,11 @@ pub enum ClientUpscalerMode {
         help = "AMD CAS single-pass scaling filter (full RGB + sharpening in one pass, no intermediate image)"
     ))]
     Cas = 2,
+    #[schema(strings(
+        display_name = "FSR 1 (sharpest)",
+        help = "AMD FSR 1 EASU edge-adaptive full-RGB upscaler (12-tap directional Lanczos-like kernel). Strongest, most visible upscale improvement."
+    ))]
+    Fsr1 = 3,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -854,7 +859,7 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Upscaler sharpness",
-        help = "SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0 (40-60 recommended)."
+        help = "SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0. FSR 1: EASU kernel sharpness bias (50 = standard AMD EASU, higher = crisper edges)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
@@ -874,6 +879,30 @@ pub struct ClientEffectsConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub film_grain_animate: bool,
+
+    #[schema(strings(
+        display_name = "Big dark-grain strength (mids/darks, 0 = off)",
+        help = "Adds bigger dark-biased grain clumps for shadows and midtones using your formula. 0 = off, 20 = bigStrength 0.03 (recommended), 100 = 0.15."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub big_grain_strength: u64,
+
+    #[schema(strings(
+        display_name = "Big grain clump size (px)",
+        help = "Clump size in pixels (floor(fragCoord / size) quantization). Default 4 px (try 2-6)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 1, max = 12, step = 1)))]
+    pub big_grain_size: u64,
+
+    #[schema(strings(
+        display_name = "Big grain speed",
+        help = "Time multiplier for big grain (default 1 = 1.0 as in snippet; 10 matches original fine grain speed)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 0, max = 50, step = 1)))]
+    pub big_grain_speed: u64,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -1956,11 +1985,14 @@ pub fn session_settings_default() -> SettingsDefault {
                 enabled: false,
                 content: ClientEffectsConfigDefault {
                     upscaler: ClientUpscalerModeDefault {
-                        variant: ClientUpscalerModeDefaultVariant::Sgsr,
+                        variant: ClientUpscalerModeDefaultVariant::Fsr1,
                     },
                     sharpness: 50,
                     film_grain: 0,
                     film_grain_animate: true,
+                    big_grain_strength: 20,
+                    big_grain_size: 4,
+                    big_grain_speed: 1,
                 },
             },
             adapter_index: 0,

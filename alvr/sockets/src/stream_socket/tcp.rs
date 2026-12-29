@@ -141,9 +141,17 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                         &mut *(&mut prefix_bytes as *mut [u8] as *mut [MaybeUninit<u8>])
                     })
                     .handle_try_again()?;
+                if count == 0 {
+                    // TCP EOF: peer closed connection. Without this check peek() returns
+                    // Ok(0) forever and spins the reader thread in an infinite loop, hanging
+                    // the thread join during client disconnect/reconnect teardown.
+                    con_bail!("Stream socket closed by peer (EOF in header)");
+                }
                 if count == PACKET_PREFIX_SIZE {
                     break;
                 }
+                // Partial prefix peeked; back off briefly instead of busy-spinning.
+                std::thread::sleep(Duration::from_millis(1));
             }
 
             let stream_id = u16::from_le_bytes(prefix_bytes[0..2].try_into().unwrap());
@@ -178,7 +186,11 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
             let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()
                 [in_progress_packet.cursor..in_progress_packet.buffer_size];
 
-            in_progress_packet.cursor += self.inner.recv(sub_buffer).handle_try_again()?;
+            let read = self.inner.recv(sub_buffer).handle_try_again()?;
+            if read == 0 {
+                con_bail!("Stream socket closed by peer (EOF in payload)");
+            }
+            in_progress_packet.cursor += read;
         }
 
         // All writing was done to uninit capacity, here we set the final buffer length

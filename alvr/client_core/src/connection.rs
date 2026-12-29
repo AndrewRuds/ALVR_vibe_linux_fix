@@ -11,7 +11,7 @@ use alvr_common::{
     ALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
     dbg_connection, debug, error, info,
     parking_lot::{Condvar, Mutex, RwLock},
-    wait_rwlock, warn,
+    warn,
 };
 use alvr_packets::{
     AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ConnectionAcceptedInfo,
@@ -152,10 +152,11 @@ fn connection_pipeline(
         }
     };
 
-    let mut connection_state_lock = ctx.state.write();
     let disconnect_notif = Arc::new(Condvar::new());
 
-    *connection_state_lock = ConnectionState::Connecting;
+    // Never hold ctx.state write lock across the pipeline: worker threads read it
+    // via is_streaming(). Use short write guards instead.
+    *ctx.state.write() = ConnectionState::Connecting;
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
     let microphone_sample_rate =
@@ -282,7 +283,10 @@ fn connection_pipeline(
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
                     Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
+                    Err(ConnectionError::Other(_)) => {
+                        *ctx.state.write() = ConnectionState::Disconnecting;
+                        return;
+                    }
                 };
                 let Ok((header, nal)) = data.get() else {
                     return;
@@ -339,6 +343,8 @@ fn connection_pipeline(
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")
                 }
             }
+            // Ensure main teardown loop wakes even if thread exits for another reason.
+            *ctx.state.write() = ConnectionState::Disconnecting;
         }
     });
 
@@ -437,7 +443,7 @@ fn connection_pipeline(
                 {
                     info!("Server disconnected. Cause: {e:?}");
                     set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-
+                    *ctx.state.write() = ConnectionState::Disconnecting;
                     break;
                 }
 
@@ -466,6 +472,8 @@ fn connection_pipeline(
                 }
             }
 
+            // Notify main poll loop via shared state on exit.
+            *ctx.state.write() = ConnectionState::Disconnecting;
             disconnect_notif.notify_one();
         }
     });
@@ -473,7 +481,6 @@ fn connection_pipeline(
     let control_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming(&ctx) {
@@ -491,7 +498,8 @@ fn connection_pipeline(
                     Ok(ServerControlPacket::Restarting) => {
                         info!("{SERVER_RESTART_MESSAGE}");
                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
-                        disconnect_notif.notify_one();
+                        *ctx.state.write() = ConnectionState::Disconnecting;
+                        break;
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
                         event_queue
@@ -509,7 +517,8 @@ fn connection_pipeline(
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
                             set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
-                            disconnect_notif.notify_one();
+                            *ctx.state.write() = ConnectionState::Disconnecting;
+                            break;
                         } else {
                             continue;
                         }
@@ -517,7 +526,8 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        *ctx.state.write() = ConnectionState::Disconnecting;
+                        break;
                     }
                 }
 
@@ -529,7 +539,6 @@ fn connection_pipeline(
     let stream_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             while is_streaming(&ctx) {
                 match stream_socket.recv() {
@@ -538,7 +547,8 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        *ctx.state.write() = ConnectionState::Disconnecting;
+                        break;
                     }
                 }
             }
@@ -557,14 +567,17 @@ fn connection_pipeline(
     }
     event_queue.lock().push_back(streaming_start_event);
 
-    *connection_state_lock = ConnectionState::Streaming;
+    *ctx.state.write() = ConnectionState::Streaming;
 
     dbg_connection!("connection_pipeline: Unlock streams");
 
-    // Unlock CONNECTION_STATE and block thread
-    wait_rwlock(&disconnect_notif, &mut connection_state_lock);
+    // Poll is_streaming rather than waiting on a predicate-less Condvar: a lost or early
+    // notification could otherwise strand this thread forever while workers keep looping.
+    while is_streaming(&ctx) {
+        thread::sleep(Duration::from_millis(50));
+    }
 
-    *connection_state_lock = ConnectionState::Disconnecting;
+    *ctx.state.write() = ConnectionState::Disconnecting;
 
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
@@ -574,9 +587,6 @@ fn connection_pipeline(
     event_queue
         .lock()
         .push_back(ClientCoreEvent::StreamingStopped);
-
-    // Remove lock to allow threads to properly exit:
-    drop(connection_state_lock);
 
     dbg_connection!("connection_pipeline: Destroying streams");
 

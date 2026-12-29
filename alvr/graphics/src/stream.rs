@@ -57,6 +57,9 @@ pub struct PostProcessParams {
     pub grain_amount: f32,
     pub grain_animate: bool,
     pub extra_sharpen: f32,
+    pub big_grain_size: f32,
+    pub big_grain_strength: f32,
+    pub big_grain_speed: f32,
 }
 
 pub struct StreamRenderer {
@@ -242,11 +245,11 @@ impl StreamRenderer {
 
         let post_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("stream post-processing uniforms"),
-            size: 48,
+            size: 64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        context.queue.write_buffer(&post_buffer, 0, &[0u8; 48]);
+        context.queue.write_buffer(&post_buffer, 0, &[0u8; 64]);
 
         let mut view_objects = vec![];
         let mut staging_textures_gl = vec![];
@@ -369,7 +372,7 @@ impl StreamRenderer {
         self.frame_counter.set(frame_no.wrapping_add(1));
         let params = self.post_params.get();
         let time_s = self.start_time.elapsed().as_secs_f32();
-        let mut post_floats = [0.0_f32; 12];
+        let mut post_floats = [0.0_f32; 16];
         post_floats[0] = params.upscaler_mode as f32;
         post_floats[1] = params.upscaler_sharpness;
         post_floats[2] = params.grain_amount;
@@ -381,7 +384,10 @@ impl StreamRenderer {
         post_floats[8] = time_s;
         post_floats[9] = (frame_no % 2048) as f32 * 13.7;
         post_floats[10] = params.extra_sharpen;
-        let mut post_bytes = [0_u8; 48];
+        post_floats[12] = params.big_grain_size;
+        post_floats[13] = params.big_grain_strength;
+        post_floats[14] = params.big_grain_speed;
+        let mut post_bytes = [0_u8; 64];
         for (chunk, val) in post_bytes.chunks_exact_mut(4).zip(post_floats) {
             chunk.copy_from_slice(&val.to_ne_bytes());
         }
