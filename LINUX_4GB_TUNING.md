@@ -1,5 +1,16 @@
 # Linux 4 GB GPU / NVENC tuning (fork additions)
 
+### Debugging Intel VAAPI open failures (`Failed to open Intel VAAPI device`)
+
+The backend now registers an `av_log` bridge so **FFmpeg and libva's own error/warning messages** are forwarded to ALVR's `Warn` log and `/tmp/alvr-tuning-build.log` (previously they only went to `vrserver` stderr, invisible in dashboard). Before opening the device it logs node `vendor=`, `kernel_driver=`, `LIBVA_DRIVER_NAME` env, and forced driver name; on success it logs `INTEL VAAPI OPENED OK ... vendor_string=` and then `INTEL QUICK SYNC ACTIVE`.
+
+Notes and env knobs for common hybrid-laptop failures:
+- `intel-media-driver` (driver **`iHD`**) is required — old `libva-intel-driver` (`i965`) does **not** support Alder Lake Gen12. Host check: `vainfo --display drm --device /dev/dri/renderD128 | head -20` must say `Driver version: Intel iHD driver`.
+- The backend now passes FFmpeg's `"driver"` option (`vaSetDriverName`) defaulting to **`iHD`**, overriding a stray `LIBVA_DRIVER_NAME=nvidia` env var on Intel nodes.
+- `ALVR_INTEL_VAAPI_DRIVER`: override driver name (default `iHD`; set `none` or empty to not force via option).
+- If host `vainfo` works **but** `vrserver` fails inside Steam's runtime (libva inside Steam runtime looks in its bundled driver dir), try adding to SteamVR launch options:
+  `LIBVA_DRIVERS_PATH=/usr/lib/dri` (or `/usr/lib/x86_64-linux-gnu/dri` if that's where `iHD_drv_video.so` is — on Arch it is `/usr/lib/dri`).
+
 ## Intel Quick Sync (Alder Lake iGPU) encoder backend
 
 Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, SteamVR compositor and ALVR's Vulkan compose/warp/FFR renderer stay on NVIDIA. Frees roughly ~350–600 MB of NVIDIA VRAM (CUDA context + NVENC input/internal surfaces). SteamVR compositor and per-eye render cannot move to Intel because cross-vendor Vulkan imports of SteamVR's NVIDIA swap textures fail.

@@ -7,16 +7,60 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/opt.h>
 }
 
 namespace {
+
+// ALVR's direct-mode fork never registers an av_log callback, so FFmpeg's and
+// libva's own error messages ("vaInitialize failed ...", dlopen errors) went only
+// to vrserver's stderr. Forward warnings/errors to ALVR Warn() (non-modal) and
+// /tmp/alvr-tuning-build.log so VAAPI failures are diagnosable from logs.
+void ffmpegLogBridge(void*, int level, const char* fmt, va_list args) {
+    if (level > AV_LOG_WARNING) {
+        return;
+    }
+    char buf[1024];
+    int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
+    if (n <= 0) {
+        return;
+    }
+    std::string msg(buf, std::min<size_t>(size_t(n), sizeof(buf) - 1));
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+        msg.pop_back();
+    }
+    if (msg.empty()) {
+        return;
+    }
+    std::string full = "FFmpeg/libva: " + msg;
+    Warn("%s", full.c_str());
+    alvr::appendBuildStampFile(full.c_str());
+}
+
+void ensureFfmpegLogBridge() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        av_log_set_level(AV_LOG_WARNING);
+        av_log_set_callback(ffmpegLogBridge);
+    });
+}
+
+std::string avErrorString(int err) {
+    char buf[AV_ERROR_MAX_STRING_SIZE] {};
+    av_strerror(err, buf, sizeof(buf));
+    return std::string(buf);
+}
 
 std::string pickIntelNode() {
     const char* envNode = std::getenv("ALVR_INTEL_VAAPI_DEVICE");
@@ -676,12 +720,93 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
 }
 
 void alvr::EncodePipelineIntelVAAPI::initVa() {
+    ensureFfmpegLogBridge();
     m_intelDevicePath = findIntelRenderNode();
+
+    // Print node vendor + environment so a wrong node or LIBVA_DRIVER_NAME=nvidia
+    // override is visible immediately.
+    std::string nodeBase = std::filesystem::path(m_intelDevicePath).filename().string();
+    std::string sysDir = "/sys/class/drm/" + nodeBase + "/device/";
+    std::string vendor = "unknown";
+    std::string kernelDriver = "unknown";
+    {
+        std::ifstream vf(sysDir + "vendor");
+        if (vf.good()) {
+            vf >> vendor;
+        }
+        std::error_code ec;
+        auto drv = std::filesystem::read_symlink(sysDir + "driver", ec);
+        if (!ec) {
+            kernelDriver = drv.filename().string();
+        }
+    }
+    const char* vaEnv = std::getenv("LIBVA_DRIVER_NAME");
+    std::string vaEnvStr = vaEnv ? vaEnv : "(unset)";
+
+    std::string driverName = "iHD";
+    if (const char* envDriver = std::getenv("ALVR_INTEL_VAAPI_DRIVER"); envDriver != nullptr) {
+        driverName = envDriver;
+    }
+
+    {
+        char line[1024];
+        std::snprintf(
+            line,
+            sizeof(line),
+            "=== INTEL VAAPI OPEN node=%s vendor=%s kernel_driver=%s LIBVA_DRIVER_NAME_env=%s forcing_driver=%s ===",
+            m_intelDevicePath.c_str(),
+            vendor.c_str(),
+            kernelDriver.c_str(),
+            vaEnvStr.c_str(),
+            driverName.c_str()
+        );
+        Warn("%s", line);
+        alvr::appendBuildStampFile(line);
+    }
+    if (vendor != "0x8086") {
+        Warn(
+            "Intel QSV: node %s reports PCI vendor %s (expected Intel 0x8086)! Override with ALVR_INTEL_VAAPI_DEVICE.",
+            m_intelDevicePath.c_str(),
+            vendor.c_str()
+        );
+    }
+
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "connection_type", "drm", 0);
+    if (!driverName.empty() && driverName != "none") {
+        av_dict_set(&opts, "driver", driverName.c_str(), 0);
+    }
+
     int err = av_hwdevice_ctx_create(
-        &m_vaDevice, AV_HWDEVICE_TYPE_VAAPI, m_intelDevicePath.c_str(), nullptr, 0
+        &m_vaDevice, AV_HWDEVICE_TYPE_VAAPI, m_intelDevicePath.c_str(), opts, 0
     );
+    av_dict_free(&opts);
     if (err < 0) {
-        throw std::runtime_error("Failed to open Intel VAAPI device " + m_intelDevicePath);
+        throw std::runtime_error(
+            "Failed to open Intel VAAPI device " + m_intelDevicePath + " (" + avErrorString(err)
+            + " code=" + std::to_string(err) + "); see FFmpeg/libva lines above"
+        );
+    }
+
+    {
+        // Vendor string from initialized VAAPI display: proves which driver actually bound.
+        AVVAAPIDeviceContext* vaDevCtx = reinterpret_cast<AVVAAPIDeviceContext*>(
+            reinterpret_cast<AVHWDeviceContext*>(m_vaDevice->data)->hwctx
+        );
+        std::string vendorStr = "unknown";
+        if (vaDevCtx && vaDevCtx->display) {
+            const char* vs = vaQueryVendorString(vaDevCtx->display);
+            if (vs) {
+                vendorStr = vs;
+            }
+        }
+        char line[1024];
+        std::snprintf(
+            line, sizeof(line), "=== INTEL VAAPI OPENED OK device=%s vendor_string=%s ===",
+            m_intelDevicePath.c_str(), vendorStr.c_str()
+        );
+        Warn("%s", line);
+        alvr::appendBuildStampFile(line);
     }
 
     m_vaFramesPool = av_hwframe_ctx_alloc(m_vaDevice);
