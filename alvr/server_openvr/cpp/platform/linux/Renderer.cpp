@@ -538,6 +538,17 @@ Renderer::Renderer(
 ) {
     outExtent = createInfo.outputExtent;
     m_stagingCount = static_cast<u32>(std::min<size_t>(pipeCIs.size(), StagingImgCount));
+    m_stagingExtent = vk::Extent2D {
+        .width = createInfo.inputEyeExtent.width * 2,
+        .height = createInfo.inputEyeExtent.height,
+    };
+    m_pipeFullOut.clear();
+    for (auto const& ci : pipeCIs) {
+        m_pipeFullOut.push_back(ci.fullOutIntermediate);
+        if (ci.fullOutIntermediate) {
+            m_stagingExtent = createInfo.outputExtent;
+        }
+    }
 
     createInputs(vkCtx, createInfo);
 
@@ -1008,11 +1019,9 @@ void Renderer::render(
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
         u32 stagingIdx = m_stagingCount > 0 ? (pipeIdx + 1) % m_stagingCount : 0;
         Image* nextOut = pipeIdx + 1 == pipes.size() ? &output.image : &stagingImgs[stagingIdx];
-        vk::Extent2D targetExtent = pipeIdx + 1 == pipes.size() ? outExtent
-                                                                : vk::Extent2D {
-                                                                      .width = eyeExtent.width * 2,
-                                                                      .height = eyeExtent.height,
-                                                                  };
+        vk::Extent2D targetExtent = (pipeIdx + 1 == pipes.size() || m_pipeFullOut.at(pipeIdx))
+            ? outExtent
+            : m_stagingExtent;
 
         transitionImage(
             *prev,
@@ -1104,7 +1113,8 @@ void Renderer::createInputs(VkContext const& vkCtx, RendererCreateInfo& createIn
     auto stagingImgCI = inputImgCI;
     stagingImgCI.flags = {};
     stagingImgCI.format = unormFormat;
-    stagingImgCI.extent.width = eyeExtent.width * 2;
+    stagingImgCI.extent.width = m_stagingExtent.width;
+    stagingImgCI.extent.height = m_stagingExtent.height;
     stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
         | vk::ImageUsageFlagBits::eStorage;
 

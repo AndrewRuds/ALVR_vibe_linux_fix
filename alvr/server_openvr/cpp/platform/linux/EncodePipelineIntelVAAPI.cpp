@@ -62,6 +62,11 @@ std::string avErrorString(int err) {
     return std::string(buf);
 }
 
+void atomicMaxU64(std::atomic<uint64_t>& slot, uint64_t val) {
+    uint64_t prev = slot.load(std::memory_order_relaxed);
+    while (val > prev && !slot.compare_exchange_weak(prev, val, std::memory_order_relaxed)) { }
+}
+
 std::string pickIntelNode() {
     const char* envNode = std::getenv("ALVR_INTEL_VAAPI_DEVICE");
     if (envNode != nullptr && *envNode != '\0') {
@@ -169,6 +174,8 @@ alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
     m_asyncDepth = static_cast<int>(std::clamp(
         envInt("ALVR_INTEL_VAAPI_ASYNC_DEPTH", settings->m_intelVaapiAsyncDepth), 1LL, 4LL
     ));
+    m_lowPower
+        = envInt("ALVR_INTEL_VAAPI_LP_MODE", settings->m_intelVaapiLowPower ? 1LL : 0LL) != 0;
 
     auto params = GetDynamicEncoderParams();
     int64_t initialBitrate = (params.updated && params.bitrate_bps > 0)
@@ -573,15 +580,14 @@ void alvr::EncodePipelineIntelVAAPI::PushFrame(uint64_t targetTimestampNs, bool 
         m_lastPushDropped = true;
         throw;
     }
-    m_statNv12Us.fetch_add(
-        uint64_t(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - tNv0
-            )
-                .count()
-        ),
-        std::memory_order_relaxed
+    uint64_t const nv12UsSample = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - tNv0
+        )
+            .count()
     );
+    m_statNv12Us.fetch_add(nv12UsSample, std::memory_order_relaxed);
+    atomicMaxU64(m_maxNv12Us, nv12UsSample);
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -761,19 +767,17 @@ void alvr::EncodePipelineIntelVAAPI::threadMain() {
                 }
             }
             m_statJobsDone.fetch_add(1, std::memory_order_relaxed);
-            m_statUploadUs.fetch_add(
-                uint64_t(
-                    std::chrono::duration_cast<std::chrono::microseconds>(tUp1 - tUp0).count()
-                ),
-                std::memory_order_relaxed
+            uint64_t const upUsSample = uint64_t(
+                std::chrono::duration_cast<std::chrono::microseconds>(tUp1 - tUp0).count()
             );
+            m_statUploadUs.fetch_add(upUsSample, std::memory_order_relaxed);
+            atomicMaxU64(m_maxUploadUs, upUsSample);
             auto const tEnc1 = std::chrono::steady_clock::now();
-            m_statEncodeUs.fetch_add(
-                uint64_t(
-                    std::chrono::duration_cast<std::chrono::microseconds>(tEnc1 - tUp1).count()
-                ),
-                std::memory_order_relaxed
+            uint64_t const encUsSample = uint64_t(
+                std::chrono::duration_cast<std::chrono::microseconds>(tEnc1 - tUp1).count()
             );
+            m_statEncodeUs.fetch_add(encUsSample, std::memory_order_relaxed);
+            atomicMaxU64(m_maxEncodeUs, encUsSample);
         }
     } catch (std::exception const& e) {
         {
@@ -913,72 +917,102 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
     if (!codec) {
         throw std::runtime_error(std::string("Encoder not built in FFmpeg: ") + encoderName);
     }
-    m_vaCtx = avcodec_alloc_context3(codec);
-    if (!m_vaCtx) {
-        throw std::runtime_error("avcodec_alloc_context3 VAAPI failed");
-    }
-
-    m_vaCtx->width = int(m_width);
-    m_vaCtx->height = int(m_height);
-    m_vaCtx->pix_fmt = AV_PIX_FMT_VAAPI;
-    m_vaCtx->sw_pix_fmt = AV_PIX_FMT_NV12;
-    m_vaCtx->hw_frames_ctx = av_buffer_ref(m_vaFramesPool);
-    m_vaCtx->time_base = AVRational { 1, 1000000000 };
-    m_vaCtx->framerate = AVRational { m_refreshRate, 1 };
-    m_vaCtx->max_b_frames = 0;
-    m_vaCtx->gop_size = INT32_MAX / 2;
-    m_vaCtx->color_range = AVCOL_RANGE_JPEG;
-    m_vaCtx->colorspace = AVCOL_SPC_BT709;
-    m_vaCtx->color_primaries = AVCOL_PRI_BT709;
-    m_vaCtx->color_trc = AVCOL_TRC_IEC61966_2_1;
-    m_vaCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-
-    if (m_codecId == ALVR_CODEC_H264) {
-        m_vaCtx->profile = m_h264Profile;
-        av_opt_set(m_vaCtx->priv_data, "coder", m_entropyCoding == ALVR_CAVLC ? "vlc" : "ac", 0);
-    } else {
-        m_vaCtx->profile = AV_PROFILE_HEVC_MAIN;
-    }
-
-    av_opt_set_int(m_vaCtx->priv_data, "compression_level", m_compressionLevel, 0);
-    m_vaCtx->compression_level = m_compressionLevel;
-
     const char* rcModeEnv = std::getenv("ALVR_INTEL_VAAPI_RC_MODE");
     std::string rcMode = (rcModeEnv != nullptr && *rcModeEnv != '\0') ? rcModeEnv : "CBR";
-    av_opt_set(m_vaCtx->priv_data, "rc_mode", rcMode.c_str(), 0);
-    av_opt_set_int(m_vaCtx->priv_data, "async_depth", m_asyncDepth, 0);
-    if (rcMode == "CQP") {
-        int qp = int(std::clamp(envInt("ALVR_INTEL_VAAPI_QP", 24), 1LL, 51LL));
-        m_vaCtx->global_quality = qp;
-        av_opt_set_int(m_vaCtx->priv_data, "qp", qp, 0);
+    int64_t br = m_requestedBitrate.load();
+    m_openedBitrate.store(br);
+
+    // Prefer Intel's fixed-function VDEnc low-power entrypoint (EncSliceLP): it
+    // avoids VME pre-encode passes and typically cuts HW encode latency in half
+    // on Alder Lake. Fall back to standard entrypoint automatically on failure.
+    std::vector<bool> lpCandidates;
+    if (m_lowPower) {
+        lpCandidates.push_back(true);
     }
-    m_vaCtx->refs = 1;
+    lpCandidates.push_back(false);
+
+    err = AVERROR_EXTERNAL;
+    for (bool lp : lpCandidates) {
+        m_vaCtx = avcodec_alloc_context3(codec);
+        if (!m_vaCtx) {
+            throw std::runtime_error("avcodec_alloc_context3 VAAPI failed");
+        }
+
+        m_vaCtx->width = int(m_width);
+        m_vaCtx->height = int(m_height);
+        m_vaCtx->pix_fmt = AV_PIX_FMT_VAAPI;
+        m_vaCtx->sw_pix_fmt = AV_PIX_FMT_NV12;
+        m_vaCtx->hw_frames_ctx = av_buffer_ref(m_vaFramesPool);
+        m_vaCtx->time_base = AVRational { 1, 1000000000 };
+        m_vaCtx->framerate = AVRational { m_refreshRate, 1 };
+        m_vaCtx->max_b_frames = 0;
+        m_vaCtx->gop_size = INT32_MAX / 2;
+        m_vaCtx->color_range = AVCOL_RANGE_JPEG;
+        m_vaCtx->colorspace = AVCOL_SPC_BT709;
+        m_vaCtx->color_primaries = AVCOL_PRI_BT709;
+        m_vaCtx->color_trc = AVCOL_TRC_IEC61966_2_1;
+        m_vaCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+
+        if (m_codecId == ALVR_CODEC_H264) {
+            m_vaCtx->profile = m_h264Profile;
+            av_opt_set(
+                m_vaCtx->priv_data, "coder", m_entropyCoding == ALVR_CAVLC ? "vlc" : "ac", 0
+            );
+        } else {
+            m_vaCtx->profile = AV_PROFILE_HEVC_MAIN;
+        }
+
+        av_opt_set_int(m_vaCtx->priv_data, "compression_level", m_compressionLevel, 0);
+        m_vaCtx->compression_level = m_compressionLevel;
+        av_opt_set_int(m_vaCtx->priv_data, "low_power", lp ? 1 : 0, 0);
+
+        av_opt_set(m_vaCtx->priv_data, "rc_mode", rcMode.c_str(), 0);
+        av_opt_set_int(m_vaCtx->priv_data, "async_depth", m_asyncDepth, 0);
+        if (rcMode == "CQP") {
+            int qp = int(std::clamp(envInt("ALVR_INTEL_VAAPI_QP", 24), 1LL, 51LL));
+            m_vaCtx->global_quality = qp;
+            av_opt_set_int(m_vaCtx->priv_data, "qp", qp, 0);
+        }
+        m_vaCtx->refs = 1;
+
+        m_vaCtx->bit_rate = br;
+        m_vaCtx->rc_max_rate = br;
+        // ~500 ms VBV buffer. A 1-frame VBV (br/framerate) starves Intel CBR rate
+        // control and stalls throughput; ~500 ms still bounds latency bursts.
+        m_vaCtx->rc_buffer_size = br / 2;
+
+        err = avcodec_open2(m_vaCtx, codec, nullptr);
+        if (err >= 0) {
+            m_lowPowerActive = lp;
+            break;
+        }
+        Warn(
+            "Intel VAAPI: avcodec_open2 failed with low_power=%d: %s (%d)%s\n",
+            lp ? 1 : 0,
+            avErrorString(err).c_str(),
+            err,
+            lp ? " - retrying standard VME entrypoint" : ""
+        );
+        alvr::appendBuildStampFile("Intel VAAPI low_power open2 failed, trying next candidate");
+        avcodec_free_context(&m_vaCtx);
+    }
+    if (!m_vaCtx) {
+        throw alvr::AvException("Intel VAAPI avcodec_open2 failed:", err);
+    }
 
     {
         char cfgLine[512];
         std::snprintf(
             cfgLine,
             sizeof(cfgLine),
-            "=== INTEL QSV CONFIG compression_level=%d async_depth=%d rc_mode=%s ===",
+            "=== INTEL QSV CONFIG compression_level=%d async_depth=%d rc_mode=%s low_power=%d ===",
             m_compressionLevel,
             m_asyncDepth,
-            rcMode.c_str()
+            rcMode.c_str(),
+            m_lowPowerActive ? 1 : 0
         );
         Warn("%s", cfgLine);
         alvr::appendBuildStampFile(cfgLine);
-    }
-
-    int64_t br = m_requestedBitrate.load();
-    m_openedBitrate.store(br);
-    m_vaCtx->bit_rate = br;
-    m_vaCtx->rc_max_rate = br;
-    // ~500 ms VBV buffer. A 1-frame VBV (br/framerate) starves Intel CBR rate
-    // control and stalls throughput; ~500 ms still bounds latency bursts.
-    m_vaCtx->rc_buffer_size = br / 2;
-
-    err = avcodec_open2(m_vaCtx, codec, nullptr);
-    if (err < 0) {
-        throw alvr::AvException("Intel VAAPI avcodec_open2 failed:", err);
     }
 
     m_vaFrame = av_frame_alloc();
@@ -990,11 +1024,12 @@ void alvr::EncodePipelineIntelVAAPI::initVa() {
     std::snprintf(
         line,
         sizeof(line),
-        "=== INTEL QUICK SYNC ACTIVE codec=%s %ux%u device=%s ===",
+        "=== INTEL QUICK SYNC ACTIVE codec=%s %ux%u device=%s low_power=%d ===",
         m_codecId == ALVR_CODEC_HEVC ? "HEVC" : "H264",
         m_width,
         m_height,
-        m_intelDevicePath.c_str()
+        m_intelDevicePath.c_str(),
+        m_lowPowerActive ? 1 : 0
     );
     Warn("%s", line);
     alvr::appendBuildStampFile(line);
@@ -1022,6 +1057,9 @@ void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
     uint64_t const staleOut = m_staleOutDrops.exchange(0, std::memory_order_relaxed);
     uint64_t const ysum = m_statYsum.exchange(0, std::memory_order_relaxed);
     uint64_t const ycnt = m_statYcount.exchange(0, std::memory_order_relaxed);
+    uint64_t const nv12MaxUs = m_maxNv12Us.exchange(0, std::memory_order_relaxed);
+    uint64_t const upMaxUs = m_maxUploadUs.exchange(0, std::memory_order_relaxed);
+    uint64_t const encMaxUs = m_maxEncodeUs.exchange(0, std::memory_order_relaxed);
 
     if (jobs == 0 && pkts == 0 && slotStarved == 0 && queueDrops == 0 && staleOut == 0) {
         return;
@@ -1034,18 +1072,22 @@ void alvr::EncodePipelineIntelVAAPI::maybeLogStats() {
     double const encMs = jobs ? (double(encUs) / double(jobs)) / 1000.0 : 0.0;
     double const yMean = ycnt ? double(ysum) / double(ycnt) : -1.0;
 
-    char line[768];
+    char line[1024];
     std::snprintf(
         line,
         sizeof(line),
         "=== INTEL QSV STATS thread_fps=%.1f packet_fps=%.1f nv12_ms=%.2f upload_ms=%.2f "
-        "encode_ms=%.2f drops_slot_starved=%llu drops_queue_unencoded=%llu "
+        "encode_ms=%.2f max_nv12_ms=%.2f max_up_ms=%.2f max_enc_ms=%.2f "
+        "drops_slot_starved=%llu drops_queue_unencoded=%llu "
         "drops_stale_packet=%llu errors=%llu y_mean=%.1f ===",
         fps,
         pktFps,
         nv12Ms,
         upMs,
         encMs,
+        double(nv12MaxUs) / 1000.0,
+        double(upMaxUs) / 1000.0,
+        double(encMaxUs) / 1000.0,
         (unsigned long long)slotStarved,
         (unsigned long long)queueDrops,
         (unsigned long long)staleOut,

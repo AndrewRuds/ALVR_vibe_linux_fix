@@ -83,6 +83,8 @@ private:
     uint32_t m_encodeWaitMs = 12;
     int m_compressionLevel = 7;
     int m_asyncDepth = 1;
+    bool m_lowPower = true;
+    bool m_lowPowerActive = false;
     std::atomic<bool> m_idrPending { false };
     std::atomic<uint64_t> m_staleOutDrops { 0 };
 
@@ -92,6 +94,9 @@ private:
     std::atomic<uint64_t> m_statNv12Us { 0 };
     std::atomic<uint64_t> m_statUploadUs { 0 };
     std::atomic<uint64_t> m_statEncodeUs { 0 };
+    std::atomic<uint64_t> m_maxNv12Us { 0 };
+    std::atomic<uint64_t> m_maxUploadUs { 0 };
+    std::atomic<uint64_t> m_maxEncodeUs { 0 };
     std::atomic<uint64_t> m_statVaErrors { 0 };
     std::atomic<uint64_t> m_statYsum { 0 };
     std::atomic<uint64_t> m_statYcount { 0 };

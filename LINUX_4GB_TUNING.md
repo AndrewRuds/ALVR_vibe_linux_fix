@@ -11,6 +11,16 @@ Notes and env knobs for common hybrid-laptop failures:
 - If host `vainfo` works **but** `vrserver` fails inside Steam's runtime (libva inside Steam runtime looks in its bundled driver dir), try adding to SteamVR launch options:
   `LIBVA_DRIVERS_PATH=/usr/lib/dri` (or `/usr/lib/x86_64-linux-gnu/dri` if that's where `iHD_drv_video.so` is — on Arch it is `/usr/lib/dri`).
 
+## Server-side FSR1 upscaler (no client rebuild, works with NVENC and QSV)
+
+FSR1 is a **spatial-only** upscaler (EASU + RCAS) — unlike XeSS or FSR2/3 it needs **no motion vectors, depth or jitter history**, so it can run cleanly on ALVR's final stereo frame right before encoding. ALVR runs the two Vulkan compute passes (`fsr1_easu.comp` → `fsr1_rcas_warp.comp`) **on the NVIDIA GPU where ALVR already renders**, before NV12 conversion / NVENC. Putting an upscaler on Intel after the NV12 bridge would only add another PCIe round-trip and Vulkan device sync (~5–10 ms extra latency).
+
+- **Enable in dashboard:** Video → **Server-side FSR1 upscaling** (off by default; restart SteamVR after toggling), with **FSR1 RCAS sharpness** slider (default 60).
+- **How to get quality + framerate together:** keep **Transcoding view resolution** (encode resolution) at your target (e.g. ~1300–1500 px per eye), and lower **Emulated headset view resolution** (SteamVR game render resolution) or SteamVR per-app render scale down to ~1100 px per eye (and disable MSAA in VRChat). The game renders fewer pixels on the 4 GB RTX 3050 Ti (less VRAM pressure and smaller render-time spikes), and ALVR upscales with FSR1 before the stream.
+- **Env overrides:** `ALVR_SERVER_UPSCALER=fsr1|off` and `ALVR_UPSCALER_SHARPNESS=0..100` in SteamVR launch options.
+- **Verify:** look for `=== SERVER FSR1 UPSCALER ACTIVE <inW>x<inH> -> <outW>x<outH> ... ===` in dashboard Log and `/tmp/alvr-tuning-build.log`.
+- **Limits:** cannot be combined with foveated encoding (FFR) (automatically disabled with a warning if FFR is on). Per-eye clamping prevents left/right stereo seam bleed.
+
 ## Intel Quick Sync (Alder Lake iGPU) encoder backend
 
 Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, SteamVR compositor and ALVR's Vulkan compose/warp/FFR renderer stay on NVIDIA. Frees roughly ~350–600 MB of NVIDIA VRAM (CUDA context + NVENC input/internal surfaces). SteamVR compositor and per-eye render cannot move to Intel because cross-vendor Vulkan imports of SteamVR's NVIDIA swap textures fail.
@@ -48,6 +58,7 @@ Prerequisites on the RTX host: `sudo pacman -S --needed intel-media-driver libva
 | `ALVR_INTEL_VAAPI_ASYNC_DEPTH` | `1`–`4` (default setting `1`) | FFmpeg VAAPI `async_depth` |
 | `ALVR_INTEL_VAAPI_RC_MODE` | `CBR` (default), `CQP`, `VBR` | Rate control mode override |
 | `ALVR_INTEL_VAAPI_QP` | `1`–`51` (default `24`) | QP when `ALVR_INTEL_VAAPI_RC_MODE=CQP` |
+| `ALVR_INTEL_VAAPI_LP_MODE` | `1`/`0` (default setting `1`) | Intel `EncSliceLP` low-power VDEnc entrypoint; automatically retries standard VME entrypoint if `avcodec_open2` rejects `low_power=1` |
 
 If CBR rate control still stalls, test CQP (no rate-control VBV buffering at all, ~constant latency, stream bitrate floats with scene complexity) via SteamVR launch options:
 `ALVR_INTEL_VAAPI_RC_MODE=CQP ALVR_INTEL_VAAPI_QP=24 %command%`
@@ -57,7 +68,8 @@ If CBR rate control still stalls, test CQP (no rate-control VBV buffering at all
 Run `bash scripts/vram-log.sh ~/vram_nvenc_vs_qsv.txt` for each mode and compare peak VRAM (`used`) and jitter:
 - Check `/tmp/alvr-tuning-build.log` (or dashboard Log): look for `=== INTEL QUICK SYNC ACTIVE codec=... device=... ===` (also printed as `Warn` when `avcodec_open2` succeeded). If Intel init failed, you will see `Intel Quick Sync unavailable (...)` and fallback message.
 - Every 5 s the backend prints:
-  `INTEL QSV STATS thread_fps=... packet_fps=... nv12_ms=... upload_ms=... encode_ms=... drops_slot_starved=... drops_queue_unencoded=... drops_stale_packet=... errors=... y_mean=...`
+  `INTEL QSV STATS thread_fps=... packet_fps=... nv12_ms=... upload_ms=... encode_ms=... max_nv12_ms=... max_up_ms=... max_enc_ms=... drops_slot_starved=... drops_queue_unencoded=... drops_stale_packet=... errors=... y_mean=...`
+  `max_*` columns are worst-frame spikes in that 5 s window (averages alone hide jitter spikes).
   - `thread_fps` / `packet_fps` should be close to headset refresh rate. If low, look at which stage is slow:
     - `nv12_ms` high → NVIDIA compute shader / readback fence wait is slow.
     - `upload_ms` high → CPU copy into VAAPI surfaces (`vaMapBuffer` / memcpy) is slow.

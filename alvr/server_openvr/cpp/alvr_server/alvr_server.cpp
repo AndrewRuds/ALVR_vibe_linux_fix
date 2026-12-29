@@ -203,6 +203,10 @@ const unsigned char* COMPOSE_SHADER_COMP_SPV_PTR;
 unsigned int COMPOSE_SHADER_COMP_SPV_LEN;
 const unsigned char* NV12_READBACK_SHADER_COMP_SPV_PTR;
 unsigned int NV12_READBACK_SHADER_COMP_SPV_LEN;
+const unsigned char* FSR1_EASU_COMP_SPV_PTR;
+unsigned int FSR1_EASU_COMP_SPV_LEN;
+const unsigned char* FSR1_RCAS_WARP_COMP_SPV_PTR;
+unsigned int FSR1_RCAS_WARP_COMP_SPV_LEN;
 
 const char* g_sessionPath;
 const char* g_driverRootDir;

@@ -242,6 +242,23 @@ pub struct IntelQuickSyncConfig {
     ))]
     #[schema(gui(slider(min = 1, max = 4, step = 1)))]
     pub async_depth: u64,
+
+    #[schema(strings(
+        display_name = "QSV low-power entrypoint (EncSliceLP)",
+        help = "Use Intel's fixed-function VDEnc low-power encode pipeline (much lower HW encode latency on Alder Lake). Automatically falls back to standard VME entrypoint if driver rejects it. Env ALVR_INTEL_VAAPI_LP_MODE=0|1 overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub low_power: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ServerUpscalerConfig {
+    #[schema(strings(
+        display_name = "FSR1 RCAS sharpness",
+        help = "RCAS sharpening strength: 100 = maximum sharpness, 0 = softest. Default 60 (sharpnessLinear = exp2(-2*(100-pct)/100))."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub sharpness: u64,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -803,6 +820,13 @@ pub struct VideoConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub encode_on_igpu: bool,
+
+    #[schema(strings(
+        display_name = "Server-side FSR1 upscaling",
+        help = "Linux (NVIDIA render GPU). Spatial FSR1 EASU+RCAS upscale from SteamVR/game render resolution to encode resolution inside ALVR's Vulkan pass. Lower Emulated headset view resolution (or SteamVR render res) below Transcoding view resolution to render fewer game pixels while encoding at full resolution. Env ALVR_SERVER_UPSCALER=fsr1|off and ALVR_UPSCALER_SHARPNESS=0..100 override."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub server_upscaling: Switch<ServerUpscalerConfig>,
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
@@ -1878,6 +1902,10 @@ pub fn session_settings_default() -> SettingsDefault {
                 variant: CodecTypeDefaultVariant::H264,
             },
             encode_on_igpu: false,
+            server_upscaling: SwitchDefault {
+                enabled: false,
+                content: ServerUpscalerConfigDefault { sharpness: 60 },
+            },
             encoder_config: EncoderConfigDefault {
                 gui_collapsed: true,
                 rate_control_mode: RateControlModeDefault {
@@ -1952,6 +1980,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     fallback_to_nvenc: true,
                     compression_level: 7,
                     async_depth: 1,
+                    low_power: true,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

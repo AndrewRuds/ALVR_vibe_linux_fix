@@ -61,6 +61,9 @@ struct PipelineCreateInfo {
     std::vector<u8> shaderData;
     std::vector<vk::SpecializationMapEntry> specs;
     std::vector<u8> specData;
+    // When true, this non-final pass renders at full outExtent into an
+    // intermediate staging image (used by server upscalers like FSR1 EASU).
+    bool fullOutIntermediate = false;
 };
 
 struct RendererCreateInfo {
@@ -173,6 +176,8 @@ namespace detail {
 class Renderer {
     vk::Extent2D eyeExtent;
     vk::Extent2D outExtent;
+    vk::Extent2D m_stagingExtent { 0, 0 };
+    std::vector<bool> m_pipeFullOut;
 
     Image inputImages[ImageCount];
     Image stagingImgs[StagingImgCount];
