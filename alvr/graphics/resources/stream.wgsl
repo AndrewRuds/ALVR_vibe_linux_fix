@@ -386,22 +386,13 @@ fn postFsr1(srcUVin: vec2f, sharpPct: f32) -> vec3f {
     return clamp(pix, vec3f(0.0), vec3f(1.0));
 }
 
-// Integer lowbias32 hash -> uniform [-0.5, 0.5] noise. No sin(), no periodic mod(x,13)/mod(x,123)
-// lattice, so it never creates moving/rotating moire beats or periodic pixel-grid aliasing flicker.
-fn postHashU32(xIn: u32) -> u32 {
-    var x = xIn;
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
-fn postWhiteNoise(cellX: u32, cellY: u32, seed: u32) -> f32 {
-    let h = postHashU32(cellX ^ postHashU32(cellY ^ postHashU32(seed)));
-    let u01 = f32(h >> 8u) * (1.0 / 16777216.0);
-    return u01 - 0.5;
+// Original mod-based filmNoise math (on already-positive x). Spatial base x0 never scales with time;
+// only a bounded phase offset changes per frame, so spatial frequencies are time-invariant and never
+// sweep across the headset pixel Nyquist grid (the source of the 5-10s moire resonance flashes).
+fn postFilmNoise(x: f32) -> f32 {
+    let m13 = x % 13.0;
+    let m123 = x % 123.0;
+    return ((m13 + 1.0) * (m123 + 1.0)) % 0.01 - 0.005;
 }
 
 @fragment
@@ -506,25 +497,32 @@ fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> 
         alpha = mask;
     }
 
-    let grainSeed = u32(post.post2.y);
+    let dstSz = max(post.post1.zw, vec2f(1.0));
+    let seed = post.post2.y;
     if post.post0.z > 0.0 {
-        // Multiplicative fine grain per screen pixel (same amplitude scale: g in [-0.005, 0.005]).
-        let cx = u32(max(frag_pos.x, 0.0));
-        let cy = u32(max(frag_pos.y, 0.0));
-        let g = postWhiteNoise(cx, cy, grainSeed) * 0.01; // [-0.005, +0.005]
-        let factor = 1.0 + g * post.post0.z;
+        // Reverted to original mod-based multiplicative grain character (strength slider direct).
+        // Fixed spatial base frequency + bounded per-frame phase offset (golden-ratio step in [0,128)):
+        // full-frame-rate grain evolution, constant spatial frequencies -> no moire sweep.
+        var phase = 37.0;
+        if post.post0.w > 0.5 {
+            phase = fract(seed * 0.618034) * 128.0;
+        }
+        let guv = frag_pos.xy / dstSz;
+        let x = (guv.x + 4.0) * (guv.y + 4.0) * 10.0 + phase;
+        let g = postFilmNoise(x);
+        let factor = 1.0 - g * post.post0.z;
         color = clamp(color * vec3f(factor), vec3f(0.0), vec3f(1.0));
     }
 
     if post.post3.y > 0.0 {
         // Bigger dark-biased grain clumps for shadows and midtones (user's formula),
-        // one independent uniform noise value per quantized clump cell.
+        // also using constant spatial frequency + bounded phase offset.
         let bigSize = max(post.post3.x, 1.0);
         let bigStrength = post.post3.y;
-        let bigCellX = u32(max(floor(frag_pos.x / bigSize), 0.0));
-        let bigCellY = u32(max(floor(frag_pos.y / bigSize), 0.0));
-        let raw = postWhiteNoise(bigCellX, bigCellY, grainSeed ^ 0x9e3779b9u); // [-0.5, 0.5]
-        let n = raw + 0.5; // 0..1, matching original (raw + 0.005) * 100.0
+        let bigUV = (floor(frag_pos.xy / bigSize) * bigSize) / dstSz;
+        let bigPhase = select(7.1, fract(seed * 0.754878 + 0.31) * 32.0, post.post0.w > 0.5);
+        let raw = postFilmNoise((bigUV.x + 4.0) * (bigUV.y + 4.0) * max(post.post3.z, 0.25) + bigPhase);
+        let n = (raw + 0.005) * 100.0; // 0..1
         let darkN = (n - 0.38) * 1.8;
         let luma = dot(color, vec3f(0.299, 0.587, 0.114));
         let w = 1.0 - smoothstep(0.35, 0.85, luma);
