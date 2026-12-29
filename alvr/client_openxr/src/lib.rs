@@ -500,6 +500,7 @@ pub fn entry_point() {
                             Rc::clone(&graphics_context),
                             Arc::clone(&interaction_context),
                             config,
+                            default_view_resolution,
                         );
 
                         if !context.uses_passthrough() {

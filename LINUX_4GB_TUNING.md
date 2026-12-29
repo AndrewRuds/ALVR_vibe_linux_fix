@@ -27,6 +27,53 @@ Other details:
 - **Verify:** look for `=== SERVER UPSCALER ACTIVE algo=FSR1|CAS <inW>x<inH> -> <outW>x<outH> ... live_resize=1 ===` in dashboard Log and `/tmp/alvr-tuning-build.log`.
 - **Limits:** disabled automatically (with a warning) if foveated encoding (FFR) is on. Per-eye clamping prevents stereo seam bleed. CAS/FSR1 area limit: keep upscale ≤ 4x area (≤ 2x linear).
 
+## Client-side effects (requires client APK rebuild — works on Pico, not Meta-only)
+
+Built on branch `fix/linux-4gb-tuning` for `alvr/client_openxr` (package `alvr.client.dev`). Protocol ID is still `21-dev14` and settings travel as JSON with defaults, so server and rebuilt client pair cleanly. **No `prepare-deps` needed for the server**; server changes are only in `alvr_session` JSON settings schema.
+
+### Why stock client post-effects / SGSR were broken on Pico
+- `clientside_post_processing` was applied exclusively via `CompositionLayerSettingsFB` (`XR_FB_composition_layer_settings`) — a Meta/Facebook OpenXR extension unsupported by Pico's OpenXR runtime. Stock code dropped it to `None`.
+- Stock SGSR (`upscaling`) only enlarged the OpenXR swapchain by `upscale_factor` (1.5x) without lowering server encode resolution, and used Qualcomm's `textureGather` swizzle port (fragile across drivers).
+
+### What this client patch does
+1. **New `Video → Client effects (upscaler + film grain)` group** (Switch, off by default, `steamvr-restart` flag so dashboard groups restart cleanly). Everything runs inside ALVR's own `StreamRenderer` fragment shader on the headset GPU — no OpenXR extension dependency:
+   - **Client upscaler** button group:
+     - `Off` (normal bilinear sample)
+     - `SGSR`: Qualcomm SGSR v1-style directional luma filter ported with explicit `textureLoad` integer texel coordinates on a symmetric 12-tap neighborhood (no `textureGather` ordering ambiguity), luma gradient direction + anisotropic Lanczos2 weights, neighborhood-clamped luma delta added to RGB. Sharpness slider `0..100` maps to SGSR edge sharpness `0.0..4.0` (`50` = official `2.0`).
+     - `AMD CAS`: AMD's official CAS scaling filter in **one pass** (full RGB filtering + contrast-adaptive sharpening, `0..100` maps to CAS sharpness `0.0..1.0`, `40–60` good starting point).
+   - When `Client upscaler` is `SGSR` or `AMD CAS`, the OpenXR swapchains are allocated at **native headset recommended resolution** (`views_config[0].recommended_image_rect_width/height`), and the shader upscales the decoded stream into them.
+   - **Film grain (`0 = off`, `1–100` strength):** added **after decode** on the client → **zero stream bitrate cost** and never quantized away by QSV/NVENC. Centered zero-mean hash noise with per-frame seed and `sin(time)+2.5` breathing modulation (toggleable via `Animate film grain`).
+2. **Existing `Client-side post-processing` (`clientside_post_processing`) now works on Pico:** when `XR_FB_composition_layer_settings` is absent, `StreamRenderer` applies its `sharpening` (`Normal`/`Quality`) inside the client shader using `RealTimeConfig.clientside_post_processing` — which is already marked `real-time` on the server, so **changing that setting updates sharpening live without restarting the stream**! On Quest (where the FB extension exists) runtime layer flags are still used so there is no double sharpening.
+
+### Recommended way to use client upscaling with QSV (biggest win for your 4 GB RTX 3050 Ti)
+- Enable **Video → Client effects** → `Client upscaler = SGSR` (or `AMD CAS`) and connect once with client upscaling active so OpenXR swapchains are native-sized.
+- Set **Video → Transcoding view resolution** (server encode resolution) **lower** than native — e.g. **`1200`–`1400`** px per eye (keep `Emulated headset view resolution` / SteamVR render res moderate as well so SteamVR renders fewer pixels too, or higher if game renders it).
+- Result: server NV12 bridge copy and QSV encode scale **linearly with encode pixels** (dropping encode from ~1856² to ~1250² cuts `upload_ms` roughly in half and lowers QSV HW encode time and stream bitrate), then Pico's GPU upscales cleanly to native swapchain with SGSR/CAS.
+- For pure film grain (no upscaling), enable `Client effects` with `Client upscaler = Off` and `Film grain = 15–35` — only post-decode grain on native stream, no extra encode cost.
+
+### Building the client APK on your machine
+Repo manifest `alvr/client_openxr/Cargo.toml` has `package = "alvr.client.dev"`. If you already built `dev14` from this repo (`cargo-apk`, `cargo-ndk`, Android NDK and OpenXR loaders in `deps/` are already set up):
+
+```bash
+cd /path/to/ALVR_vibe_linux_fix
+git pull --ff-only origin fix/linux-4gb-tuning
+# Protocol pre part is unchanged (still 21-dev14), package name is alvr.client.dev
+cargo xtask build-client --release
+```
+
+Output APK: **`build/alvr_client_android/alvr_client_android.apk`**.
+
+Install over ADB to your headset:
+```bash
+adb install -r build/alvr_client_android/alvr_client_android.apk
+# If signature mismatch (INSTALL_FAILED_UPDATE_INCOMPATIBLE) because this build
+# auto-generates debug.keystore while your old dev APK used another key:
+adb uninstall alvr.client.dev && adb install build/alvr_client_android/alvr_client_android.apk
+```
+(Or set `CARGO_APK_RELEASE_KEYSTORE=/path/to/your/previous.keystore` + `CARGO_APK_RELEASE_KEYSTORE_PASSWORD` env before `build-client` to keep the original signing key and update in place without uninstalling.)
+
+Note: `cargo xtask package-client` runs `dependencies::build_android_deps(...)` and `Profile::Distribution` — use it only if you want the full packaged distribution build; `build-client --release` is much faster when deps are already present.
+
 ## Server film grain filter (optional, off by default)
 
 Adds procedural film grain on **NVIDIA in ALVR's final existing Vulkan pass** (`quad` / `color` / `fsr1_rcas_warp` / `cas_scale_warp`) — **no extra pass, no extra intermediate texture**, negligible latency.

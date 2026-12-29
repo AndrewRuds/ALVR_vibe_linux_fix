@@ -825,6 +825,57 @@ pub struct ClientsidePostProcessingConfig {
     pub sharpening: ClientsidePostProcessingSharpeningMode,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[schema(gui = "button_group")]
+pub enum ClientUpscalerMode {
+    #[schema(strings(display_name = "Off"))]
+    Off = 0,
+    #[schema(strings(
+        display_name = "SGSR",
+        help = "Qualcomm SGSR-style luma directional upscaler (explicit texelFetch port, no textureGather swizzle bugs)"
+    ))]
+    Sgsr = 1,
+    #[schema(strings(
+        display_name = "AMD CAS",
+        help = "AMD CAS single-pass scaling filter (full RGB + sharpening in one pass, no intermediate image)"
+    ))]
+    Cas = 2,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ClientEffectsConfig {
+    #[schema(strings(
+        display_name = "Client upscaler",
+        help = "Upscales decoded stream to native headset swapchain inside ALVR's own shader on the headset (no Meta extension needed). Pair with a LOWER Transcoding view resolution to cut PC encode load and bitrate!"
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub upscaler: ClientUpscalerMode,
+
+    #[schema(strings(
+        display_name = "Upscaler sharpness",
+        help = "SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0 (40-60 recommended)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub sharpness: u64,
+
+    #[schema(strings(
+        display_name = "Film grain (post-decode, 0 = off)",
+        help = "Film grain applied on the headset AFTER decode (zero stream bitrate cost, not compressed by encoder!). 0 disables."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub film_grain: u64,
+
+    #[schema(strings(
+        display_name = "Animate film grain",
+        help = "Animate grain pattern and sin(time)+2.5 strength modulation. Off = static grain pattern."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub film_grain_animate: bool,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct UpscalingConfig {
     #[schema(strings(
@@ -947,13 +998,20 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(
         display_name = "Client-side post-processing",
-        help = "Hardware optimized algorithms, available on Quest and Pico headsets"
+        help = "On Quest uses runtime composition layer settings (real-time). On Pico/other OpenXR runtimes without XR_FB_composition_layer_settings, ALVR's client shader applies sharpening directly (requires updated client build)."
     ))]
     #[schema(flag = "real-time")]
     pub clientside_post_processing: Switch<ClientsidePostProcessingConfig>,
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
+
+    #[schema(strings(
+        display_name = "Client effects (upscaler + film grain)",
+        help = "Renders inside ALVR's own client StreamRenderer shader (works on Pico). Enable upscaler and optionally lower Video -> Transcoding view resolution so PC encodes fewer pixels while client upscales to native display resolution. Film grain runs after decode (0 bitrate cost). Restart stream/SteamVR after changing."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub client_effects: Switch<ClientEffectsConfig>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1892,6 +1950,17 @@ pub fn session_settings_default() -> SettingsDefault {
                     edge_threshold: 4.0,
                     edge_sharpness: 2.0,
                     upscale_factor: 1.5,
+                },
+            },
+            client_effects: SwitchDefault {
+                enabled: false,
+                content: ClientEffectsConfigDefault {
+                    upscaler: ClientUpscalerModeDefault {
+                        variant: ClientUpscalerModeDefaultVariant::Sgsr,
+                    },
+                    sharpness: 50,
+                    film_grain: 0,
+                    film_grain_animate: true,
                 },
             },
             adapter_index: 0,

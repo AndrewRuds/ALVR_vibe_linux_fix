@@ -41,6 +41,13 @@ struct FoveationUniforms {
 }
 @group(0) @binding(2) var<uniform> foveation: FoveationUniforms;
 
+struct PostUniforms {
+    post0: vec4f, // x: upscaler_mode (0=off,1=sgsr,2=cas), y: sharpness, z: grain_amount, w: grain_animate
+    post1: vec4f, // x: srcW, y: srcH, z: dstW, w: dstH
+    post2: vec4f, // x: time_s, y: seed, z: extra_sharpen, w: unused
+};
+@group(0) @binding(3) var<uniform> post: PostUniforms;
+
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
@@ -56,8 +63,196 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return result;
 }
 
+fn srcDimsF() -> vec2f {
+    return vec2f(textureDimensions(stream_texture));
+}
+
+fn postLoadSrc(p: vec2i, dims: vec2f) -> vec3f {
+    let hi = vec2i(i32(dims.x) - 1, i32(dims.y) - 1);
+    let c = clamp(p, vec2i(0, 0), hi);
+    return textureLoad(stream_texture, c, 0).rgb;
+}
+
+fn postLumaG(c: vec3f) -> f32 {
+    return c.g;
+}
+
+// SGSR v1 luma directional filter using explicit 12-tap coordinates (no gather swizzle dependence).
+fn postSgsr(srcUVin: vec2f, sharpnessParam: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(srcUVin, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let srcPos = uv * dims - 0.5;
+    let baseF = floor(srcPos);
+    let pl = srcPos - baseF;
+    let base = vec2i(baseF);
+
+    let baseColor = textureSampleLevel(stream_texture, stream_sampler, uv, 0.0).rgb;
+
+    let bL = postLumaG(postLoadSrc(base + vec2i(0, -1), dims));
+    let cL = postLumaG(postLoadSrc(base + vec2i(1, -1), dims));
+    let eL = postLumaG(postLoadSrc(base + vec2i(-1, 0), dims));
+    let fL = postLumaG(postLoadSrc(base + vec2i(0, 0), dims));
+    let gL = postLumaG(postLoadSrc(base + vec2i(1, 0), dims));
+    let hL = postLumaG(postLoadSrc(base + vec2i(2, 0), dims));
+    let iL = postLumaG(postLoadSrc(base + vec2i(-1, 1), dims));
+    let jL = postLumaG(postLoadSrc(base + vec2i(0, 1), dims));
+    let kL = postLumaG(postLoadSrc(base + vec2i(1, 1), dims));
+    let lL = postLumaG(postLoadSrc(base + vec2i(2, 1), dims));
+    let nL = postLumaG(postLoadSrc(base + vec2i(0, 2), dims));
+    let oL = postLumaG(postLoadSrc(base + vec2i(1, 2), dims));
+
+    let edgeVote = abs(gL - fL) + abs(gL - jL) + abs(hL - kL) + abs(fL - cL);
+    if edgeVote < (4.0 / 255.0) {
+        return baseColor;
+    }
+
+    // Gradient direction in texel space.
+    var dir = vec2f(1.0, 0.0);
+    let gx = 0.5 * ((gL - eL) + (kL - iL));
+    let gy = 0.5 * ((jL - bL) + (lL - cL));
+    let len2 = gx * gx + gy * gy;
+    if len2 > 1e-6 {
+        dir = vec2f(gx, gy) * inverseSqrt(len2);
+    }
+
+    let mean = 0.25 * (fL + gL + jL + kL);
+    let centerDelta = baseColor.g - mean;
+    let bl = bL - mean;
+    let cl = cL - mean;
+    let el = eL - mean;
+    let fl = fL - mean;
+    let gl = gL - mean;
+    let hl = hL - mean;
+    let il = iL - mean;
+    let jl = jL - mean;
+    let kl = kL - mean;
+    let ll = lL - mean;
+    let nl = nL - mean;
+    let ol = oL - mean;
+
+    let sum = abs(bl) + abs(cl) + abs(el) + abs(fl) + abs(gl) + abs(hl)
+        + abs(il) + abs(jl) + abs(kl) + abs(ll) + abs(nl) + abs(ol) + abs(centerDelta);
+    let sumSafe = max(sum, 1e-4);
+    let sumMean = 10.14185 / sumSafe;
+    let stdA = sumMean * sumMean;
+    let data = vec3f(stdA, dir.x, dir.y);
+
+    // 12 taps at integer offsets from base; off = tapPos - fragmentPos = offset - pl.
+    var aWY = weightY(-pl.x, -1.0 - pl.y, bl, data);
+    aWY += weightY(1.0 - pl.x, -1.0 - pl.y, cl, data);
+    aWY += weightY(-1.0 - pl.x, -pl.y, el, data);
+    aWY += weightY(-pl.x, -pl.y, fl, data);
+    aWY += weightY(1.0 - pl.x, -pl.y, gl, data);
+    aWY += weightY(2.0 - pl.x, -pl.y, hl, data);
+    aWY += weightY(-1.0 - pl.x, 1.0 - pl.y, il, data);
+    aWY += weightY(-pl.x, 1.0 - pl.y, jl, data);
+    aWY += weightY(1.0 - pl.x, 1.0 - pl.y, kl, data);
+    aWY += weightY(2.0 - pl.x, 1.0 - pl.y, ll, data);
+    aWY += weightY(-pl.x, 2.0 - pl.y, nl, data);
+    aWY += weightY(1.0 - pl.x, 2.0 - pl.y, ol, data);
+
+    var denom = aWY.x;
+    if abs(denom) < 1e-4 {
+        denom = 1e-4;
+    }
+    let finalY = aWY.y / denom;
+    let minY = min(min(min(fl, gl), min(jl, kl)), centerDelta);
+    let maxY = max(max(max(fl, gl), max(jl, kl)), centerDelta);
+
+    var deltaY = clamp(sharpnessParam * finalY, minY, maxY) - centerDelta;
+    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
+    return clamp(baseColor + vec3f(deltaY), vec3f(0.0), vec3f(1.0));
+}
+
+// AMD CAS scaling filter (explicit texel coordinates, green-channel weights as in default CAS_SLOW=off).
+fn postCasScale(srcUVin: vec2f, sharpness01: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(srcUVin, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let ppFull = uv * dims - 0.5;
+    let fp = floor(ppFull);
+    let pp = ppFull - fp;
+    let sp = vec2i(fp);
+
+    let a = postLoadSrc(sp + vec2i(-1, -1), dims);
+    let b = postLoadSrc(sp + vec2i(0, -1), dims);
+    let c = postLoadSrc(sp + vec2i(1, -1), dims);
+    let d = postLoadSrc(sp + vec2i(2, -1), dims);
+    let e = postLoadSrc(sp + vec2i(-1, 0), dims);
+    let f = postLoadSrc(sp + vec2i(0, 0), dims);
+    let g = postLoadSrc(sp + vec2i(1, 0), dims);
+    let h = postLoadSrc(sp + vec2i(2, 0), dims);
+    let i = postLoadSrc(sp + vec2i(-1, 1), dims);
+    let j = postLoadSrc(sp + vec2i(0, 1), dims);
+    let k = postLoadSrc(sp + vec2i(1, 1), dims);
+    let l = postLoadSrc(sp + vec2i(2, 1), dims);
+    let n = postLoadSrc(sp + vec2i(0, 2), dims);
+    let o = postLoadSrc(sp + vec2i(1, 2), dims);
+
+    let mnfG = min(min(min(b.g, e.g), min(f.g, g.g)), j.g);
+    let mxfG = max(max(max(b.g, e.g), max(f.g, g.g)), j.g);
+    let mngG = min(min(min(c.g, f.g), min(g.g, h.g)), k.g);
+    let mxgG = max(max(max(c.g, f.g), max(g.g, h.g)), k.g);
+    let mnjG = min(min(min(f.g, i.g), min(j.g, k.g)), n.g);
+    let mxjG = max(max(max(f.g, i.g), max(j.g, k.g)), n.g);
+    let mnkG = min(min(min(g.g, j.g), min(k.g, l.g)), o.g);
+    let mxkG = max(max(max(g.g, j.g), max(k.g, l.g)), o.g);
+
+    let ampfG = sqrt(clamp(min(mnfG, 1.0 - mxfG) / max(mxfG, 1e-5), 0.0, 1.0));
+    let ampgG = sqrt(clamp(min(mngG, 1.0 - mxgG) / max(mxgG, 1e-5), 0.0, 1.0));
+    let ampjG = sqrt(clamp(min(mnjG, 1.0 - mxjG) / max(mxjG, 1e-5), 0.0, 1.0));
+    let ampkG = sqrt(clamp(min(mnkG, 1.0 - mxkG) / max(mxkG, 1e-5), 0.0, 1.0));
+
+    let peak = -1.0 / mix(8.0, 5.0, clamp(sharpness01, 0.0, 1.0));
+    let wf = ampfG * peak;
+    let wg = ampgG * peak;
+    let wj = ampjG * peak;
+    let wk = ampkG * peak;
+
+    var s = (1.0 - pp.x) * (1.0 - pp.y);
+    var t = pp.x * (1.0 - pp.y);
+    var u = (1.0 - pp.x) * pp.y;
+    var v = pp.x * pp.y;
+
+    let thinB = 1.0 / 32.0;
+    s *= 1.0 / max(thinB + (mxfG - mnfG), 1e-4);
+    t *= 1.0 / max(thinB + (mxgG - mngG), 1e-4);
+    u *= 1.0 / max(thinB + (mxjG - mnjG), 1e-4);
+    v *= 1.0 / max(thinB + (mxkG - mnkG), 1e-4);
+
+    let qbe = wf * s;
+    let qch = wg * t;
+    let qf = wg * t + wj * u + s;
+    let qg = wf * s + wk * v + t;
+    let qj = wf * s + wk * v + u;
+    let qk = wg * t + wj * u + v;
+    let qin = wj * u;
+    let qlo = wk * v;
+
+    let rcpWG = 1.0 / max(2.0 * qbe + 2.0 * qch + 2.0 * qin + 2.0 * qlo + qf + qg + qj + qk, 1e-4);
+    let pix = (b * qbe + e * qbe + c * qch + h * qch
+        + i * qin + n * qin + l * qlo + o * qlo
+        + f * qf + g * qg + j * qj + k * qk) * rcpWG;
+    return clamp(pix, vec3f(0.0), vec3f(1.0));
+}
+
+fn postCasSharpen(uvIn: vec2f, strength: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(uvIn, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let stepUV = 1.0 / dims;
+    let c = textureSampleLevel(stream_texture, stream_sampler, uv, 0.0).rgb;
+    let b = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(0.0, -1.0) * stepUV, 0.0).rgb;
+    let d = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(-1.0, 0.0) * stepUV, 0.0).rgb;
+    let f = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(1.0, 0.0) * stepUV, 0.0).rgb;
+    let h = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(0.0, 1.0) * stepUV, 0.0).rgb;
+    let blur = (b + d + f + h) * 0.25;
+    let outC = c + (c - blur) * (strength * 2.0);
+    let mn = min(c, min(min(b, d), min(f, h)));
+    let mx = max(c, max(max(b, d), max(f, h)));
+    return clamp(clamp(outC, mn, mx), vec3f(0.0), vec3f(1.0));
+}
+
 @fragment
-fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> @location(0) vec4f {
     var corrected_uv = uv;
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
@@ -114,10 +309,19 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     }
 
     var color: vec3f;
-    if ENABLE_UPSCALING {
+    let pmode = i32(post.post0.x + 0.5);
+    if pmode == 1 {
+        color = postSgsr(corrected_uv, post.post0.y);
+    } else if pmode == 2 {
+        color = postCasScale(corrected_uv, post.post0.y);
+    } else if ENABLE_UPSCALING {
         color = sgsr(vec4f(corrected_uv.x, corrected_uv.y, 0.0, 0.0), upscale_source_resolution).xyz;
     } else {
         color = textureSample(stream_texture, stream_sampler, corrected_uv).rgb;
+    }
+
+    if post.post2.z > 0.0 {
+        color = postCasSharpen(corrected_uv, post.post2.z);
     }
 
     if ENABLE_SRGB_CORRECTION {
@@ -145,6 +349,16 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         // Note: because of this calculation, we require premultiplied alpha option in the XR layer
         color = max(color * mask, vec3f(0.0));
         alpha = mask;
+    }
+
+    if post.post0.z > 0.0 {
+        let guv = frag_pos.xy / max(post.post1.zw, vec2f(1.0));
+        let n = fract(sin(dot(guv, vec2f(12.9898, 78.233)) * 2.0 + post.post2.y) * 43758.5453);
+        var mult = 2.5;
+        if post.post0.w > 0.5 {
+            mult = sin(post.post2.x) + 2.5;
+        }
+        color = clamp(color + vec3f((n - 0.5) * (post.post0.z * mult)), vec3f(0.0), vec3f(1.0));
     }
 
     return vec4f(color, alpha);

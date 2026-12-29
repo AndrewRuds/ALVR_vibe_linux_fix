@@ -49,6 +49,16 @@ struct ViewObjects {
     render_target: Vec<TextureView>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PostProcessParams {
+    /// 0 = bilinear (off), 1 = SGSR, 2 = AMD CAS
+    pub upscaler_mode: u32,
+    pub upscaler_sharpness: f32,
+    pub grain_amount: f32,
+    pub grain_animate: bool,
+    pub extra_sharpen: f32,
+}
+
 pub struct StreamRenderer {
     context: Rc<GraphicsContext>,
     staging_renderer: StagingRenderer,
@@ -57,6 +67,12 @@ pub struct StreamRenderer {
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    post_buffer: Buffer,
+    post_params: Cell<PostProcessParams>,
+    start_time: std::time::Instant,
+    frame_counter: Cell<u32>,
+    staging_resolution: UVec2,
+    target_resolution: UVec2,
 }
 
 impl StreamRenderer {
@@ -99,6 +115,16 @@ impl StreamRenderer {
                 },
                 BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
@@ -214,6 +240,14 @@ impl StreamRenderer {
             ..Default::default()
         });
 
+        let post_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("stream post-processing uniforms"),
+            size: 48,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&post_buffer, 0, &[0u8; 48]);
+
         let mut view_objects = vec![];
         let mut staging_textures_gl = vec![];
         for target_swapchain in &swapchain_textures {
@@ -236,6 +270,10 @@ impl StreamRenderer {
                     BindGroupEntry {
                         binding: 2,
                         resource: foveation_buffer.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: post_buffer.as_entire_binding(),
                     },
                 ],
             });
@@ -282,7 +320,17 @@ impl StreamRenderer {
             foveated_encoding,
             foveation_buffer,
             last_foveation_center_shifts: Cell::new(None),
+            post_buffer,
+            post_params: Cell::new(PostProcessParams::default()),
+            start_time: std::time::Instant::now(),
+            frame_counter: Cell::new(0),
+            staging_resolution,
+            target_resolution: target_view_resolution,
         }
+    }
+
+    pub fn set_post_params(&self, params: PostProcessParams) {
+        self.post_params.set(params);
     }
 
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
@@ -315,6 +363,31 @@ impl StreamRenderer {
             self.last_foveation_center_shifts
                 .set(foveation_center_shifts);
         }
+
+        // Write post-processing uniforms once per render call (time + seed advance).
+        let frame_no = self.frame_counter.get();
+        self.frame_counter.set(frame_no.wrapping_add(1));
+        let params = self.post_params.get();
+        let time_s = self.start_time.elapsed().as_secs_f32();
+        let mut post_floats = [0.0_f32; 12];
+        post_floats[0] = params.upscaler_mode as f32;
+        post_floats[1] = params.upscaler_sharpness;
+        post_floats[2] = params.grain_amount;
+        post_floats[3] = if params.grain_animate { 1.0 } else { 0.0 };
+        post_floats[4] = self.staging_resolution.x as f32;
+        post_floats[5] = self.staging_resolution.y as f32;
+        post_floats[6] = self.target_resolution.x as f32;
+        post_floats[7] = self.target_resolution.y as f32;
+        post_floats[8] = time_s;
+        post_floats[9] = (frame_no % 2048) as f32 * 13.7;
+        post_floats[10] = params.extra_sharpen;
+        let mut post_bytes = [0_u8; 48];
+        for (chunk, val) in post_bytes.chunks_exact_mut(4).zip(post_floats) {
+            chunk.copy_from_slice(&val.to_ne_bytes());
+        }
+        self.context
+            .queue
+            .write_buffer(&self.post_buffer, 0, &post_bytes);
 
         let mut encoder = self
             .context
