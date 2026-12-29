@@ -783,6 +783,15 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
             if (replaced) {
                 Info("Swapped in new %ux%u textures, encoder kept\n", desc.nWidth, desc.nHeight);
             } else {
+                Info(
+                    "Full encoder rebuild on texture change: input %ux%u -> output %ux%u fmt=%u\n",
+                    desc.nWidth,
+                    desc.nHeight,
+                    rendererCI.outputExtent.width,
+                    rendererCI.outputExtent.height,
+                    desc.nFormat
+                );
+                alvr::appendBuildStampFile("OvrDirectMode full encoder rebuild on texture change");
                 enc.createImages(rendererCI);
                 enc.initEncoding();
             }

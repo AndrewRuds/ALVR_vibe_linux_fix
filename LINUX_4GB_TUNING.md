@@ -27,6 +27,17 @@ Other details:
 - **Verify:** look for `=== SERVER UPSCALER ACTIVE algo=FSR1|CAS <inW>x<inH> -> <outW>x<outH> ... live_resize=1 ===` in dashboard Log and `/tmp/alvr-tuning-build.log`.
 - **Limits:** disabled automatically (with a warning) if foveated encoding (FFR) is on. Per-eye clamping prevents stereo seam bleed. CAS/FSR1 area limit: keep upscale ≤ 4x area (≤ 2x linear).
 
+## Server film grain filter (optional, off by default)
+
+Adds procedural film grain on **NVIDIA in ALVR's final existing Vulkan pass** (`quad` / `color` / `fsr1_rcas_warp` / `cas_scale_warp`) — **no extra pass, no extra intermediate texture**, negligible latency.
+
+- Enable in **Video → Server film grain filter** (`amount` 0–100, default 20; `Animate film grain` toggle).
+- Like your Shadertoy snippet it uses `fract(sin(dot(uv, ...)*2.0) * 43758.5453)` hash and `(sin(time) + 2.5)` breathing modulation, with two small improvements:
+  - Noise is **centered around zero** (`(noise - 0.5) * mdf`) instead of pure subtraction — pure `tex - noise*mdf` would darken overall image brightness by `0.5*mdf` and crush shadow detail.
+  - A per-frame seed is mixed into the hash so the grain pattern itself changes every frame (animated mode), rather than a static pattern only changing brightness.
+- **Encoder caveat (you called it correctly):** server-side grain is added **before** HEVC/H.264 compression, so the encoder spends bitrate trying to code pseudo-random high-frequency noise (raising target bitrate spikes or reducing quality budget for edges). Client-side grain applied **after decode on the headset** costs zero stream bitrate and is the better long-term place if you rebuild the client.
+- **Env overrides:** `ALVR_FILM_GRAIN=0..100` (percentage) and `ALVR_FILM_GRAIN_ANIMATE=0|1` (read every frame once binary is running).
+
 ## Intel Quick Sync (Alder Lake iGPU) encoder backend
 
 Offloads ALVR's **encoder** to Intel Quick Sync (`VAAPI` via `iHD`) while game, SteamVR compositor and ALVR's Vulkan compose/warp/FFR renderer stay on NVIDIA. Frees roughly ~350–600 MB of NVIDIA VRAM (CUDA context + NVENC input/internal surfaces). SteamVR compositor and per-eye render cannot move to Intel because cross-vendor Vulkan imports of SteamVR's NVIDIA swap textures fail.

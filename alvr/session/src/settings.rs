@@ -286,6 +286,24 @@ pub struct ServerUpscalerConfig {
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct FilmGrainConfig {
+    #[schema(strings(
+        display_name = "Film grain amount",
+        help = "Grain strength (0-100). Folded into ALVR's final Vulkan pass on NVIDIA (zero extra passes). Added before video encoding, so encoder spends bitrate coding it; client-side grain would be even more bitrate-efficient."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub amount: u64,
+
+    #[schema(strings(
+        display_name = "Animate film grain",
+        help = "When enabled, grain pattern changes every frame and strength breathes with sin(time)+2.5 (like the Shadertoy snippet). When off, static fine grain pattern."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub animate: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
 pub struct AmfConfig {
     #[schema(
@@ -851,6 +869,13 @@ pub struct VideoConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub server_upscaling: Switch<ServerUpscalerConfig>,
+
+    #[schema(strings(
+        display_name = "Server film grain filter",
+        help = "Adds procedural film grain on NVIDIA in ALVR's final Vulkan pass before encoding. Env ALVR_FILM_GRAIN=0..100 and ALVR_FILM_GRAIN_ANIMATE=0|1 override."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub film_grain: Switch<FilmGrainConfig>,
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
@@ -1933,6 +1958,13 @@ pub fn session_settings_default() -> SettingsDefault {
                         variant: ServerUpscalerModeDefaultVariant::Fsr1,
                     },
                     sharpness: 60,
+                },
+            },
+            film_grain: SwitchDefault {
+                enabled: false,
+                content: FilmGrainConfigDefault {
+                    amount: 20,
+                    animate: true,
                 },
             },
             encoder_config: EncoderConfigDefault {

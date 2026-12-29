@@ -121,9 +121,13 @@ static_assert(sizeof(FoveationCenterShifts) == 16);
 struct PushConstants {
     WarpParams warp;
     FoveationCenterShifts centerShifts;
+    // Film grain params filled on the final pass only:
+    // x = base amplitude (0 disables), y = frame seed, z = animate flag, w = time (s).
+    float grain[4] = {};
 };
-static_assert(sizeof(PushConstants) == 128);
+static_assert(sizeof(PushConstants) == 144);
 static_assert(offsetof(PushConstants, centerShifts) == 112);
+static_assert(offsetof(PushConstants, grain) == 128);
 
 // Push constants of compose.comp, one layer per dispatch. Offsets must match
 // the GLSL block.
@@ -178,6 +182,12 @@ namespace detail {
 }
 
 class Renderer {
+public:
+    float grainAmount = 0.f;
+    bool grainAnimate = true;
+
+private:
+    uint32_t m_grainFrame = 0;
     vk::Extent2D eyeExtent;
     vk::Extent2D outExtent;
     vk::Extent2D m_stagingExtent { 0, 0 };

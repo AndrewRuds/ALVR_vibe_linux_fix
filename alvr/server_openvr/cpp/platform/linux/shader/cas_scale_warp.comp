@@ -25,6 +25,7 @@ layout (push_constant) uniform Params {
     uint pad1;
     uint pad2;
     vec4 dims; // byte offset 112: x=inW, y=inH, z=outW, w=outH
+    vec4 grain; // byte offset 128: x=amount, y=seed, z=animate, w=time
 } pc;
 
 vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
@@ -147,5 +148,12 @@ void main() {
               + i * qin + n * qin + l * qlo + o * qlo
               + f * qf + g * qg + j * qj + k * qk) * rcpWG;
 
-    imageStore(out_img, ip, vec4(clamp(pix, 0.0, 1.0), 1.0));
+    pix = clamp(pix, 0.0, 1.0);
+    if (pc.grain.x > 0.0) {
+        vec2 guv = (vec2(ip) + 0.5) / vec2(imageSize(out_img));
+        float n = fract(sin(dot(guv, vec2(12.9898, 78.233)) * 2.0 + pc.grain.y) * 43758.5453);
+        float mult = pc.grain.z > 0.5 ? (sin(pc.grain.w) + 2.5) : 2.5;
+        pix = clamp(pix + (n - 0.5) * (pc.grain.x * mult), 0.0, 1.0);
+    }
+    imageStore(out_img, ip, vec4(pix, 1.0));
 }

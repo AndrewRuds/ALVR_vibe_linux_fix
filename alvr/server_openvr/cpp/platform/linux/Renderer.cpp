@@ -3,6 +3,7 @@
 #include "alvr_server/bindings.h"
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
@@ -1023,7 +1024,10 @@ void Renderer::render(
         Image* nextOut = pipeIdx + 1 == pipes.size() ? &output.image : &stagingImgs[stagingIdx];
         vk::Extent2D targetExtent = (pipeIdx + 1 == pipes.size() || m_pipeFullOut.at(pipeIdx))
             ? outExtent
-            : m_stagingExtent;
+            : vk::Extent2D {
+                .width = eyeExtent.width * 2,
+                .height = eyeExtent.height,
+            };
 
         transitionImage(
             *prev,
@@ -1053,11 +1057,23 @@ void Renderer::render(
             passConstants.warp.enabled = 0;
         }
         if (m_pipeDynamicDims.at(pipeIdx)) {
-            // centerShifts sits at byte offset 112 of the 128-byte push block.
+            // centerShifts sits at byte offset 112 of the push block.
             passConstants.centerShifts.left[0] = float(eyeExtent.width * 2);
             passConstants.centerShifts.left[1] = float(eyeExtent.height);
             passConstants.centerShifts.right[0] = float(outExtent.width);
             passConstants.centerShifts.right[1] = float(outExtent.height);
+        }
+        if (pipeIdx + 1 == pipes.size()) {
+            passConstants.grain[0] = grainAmount;
+            passConstants.grain[1] = float(m_grainFrame++ % 2048u) * 13.7f;
+            passConstants.grain[2] = grainAnimate ? 1.0f : 0.0f;
+            passConstants.grain[3] = float(
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()
+                ).count()
+            );
+        } else {
+            passConstants.grain[0] = 0.f;
         }
         pipes[pipeIdx].render(
             vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, passConstants
@@ -1145,6 +1161,14 @@ void Renderer::replaceInputs(VkContext const& ctx, RendererCreateInfo& createInf
         img.destroy(ctx);
         img = {};
     }
+
+    bool const anyFullOut = std::any_of(
+        m_pipeFullOut.begin(), m_pipeFullOut.end(), [](bool b) { return b; }
+    );
+    m_stagingExtent = anyFullOut
+        ? outExtent
+        : vk::Extent2D { .width = createInfo.inputEyeExtent.width * 2,
+                         .height = createInfo.inputEyeExtent.height };
 
     createInputs(ctx, createInfo);
 }
