@@ -382,7 +382,13 @@ impl StreamRenderer {
         post_floats[6] = self.target_resolution.x as f32;
         post_floats[7] = self.target_resolution.y as f32;
         post_floats[8] = time_s;
-        post_floats[9] = (frame_no % 2048) as f32 * 13.7;
+        // Grain temporal seed: 24 Hz cinema grain cadence (every 3 frames at 72 Hz),
+        // or 0 for a static pattern. Integer seed avoids continuous sliding moire.
+        post_floats[9] = if params.grain_animate {
+            ((frame_no / 3) % 65536) as f32
+        } else {
+            0.0
+        };
         post_floats[10] = params.extra_sharpen;
         post_floats[12] = params.big_grain_size;
         post_floats[13] = params.big_grain_strength;

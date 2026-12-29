@@ -3,7 +3,6 @@
 #include "alvr_server/bindings.h"
 
 #include <algorithm>
-#include <chrono>
 #include <optional>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
@@ -1057,18 +1056,6 @@ void Renderer::render(
             passConstants.centerShifts.left[1] = float(eyeExtent.height);
             passConstants.centerShifts.right[0] = float(outExtent.width);
             passConstants.centerShifts.right[1] = float(outExtent.height);
-        }
-        if (pipeIdx + 1 == pipes.size()) {
-            passConstants.grain[0] = grainAmount;
-            passConstants.grain[1] = float(m_grainFrame++ % 2048u) * 13.7f;
-            passConstants.grain[2] = grainAnimate ? 1.0f : 0.0f;
-            passConstants.grain[3] = float(
-                std::chrono::duration<double>(
-                    std::chrono::steady_clock::now().time_since_epoch()
-                ).count()
-            );
-        } else {
-            passConstants.grain[0] = 0.f;
         }
         pipes[pipeIdx].render(
             vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, passConstants

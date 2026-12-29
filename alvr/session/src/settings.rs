@@ -159,14 +159,14 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub enable_weighted_prediction: bool,
     #[schema(strings(
         display_name = "Pipeline delay (frames)",
-        help = "Number of extra NVENC frames to keep in flight. 0 is lowest latency. Env ALVR_NVENC_DELAY overrides."
+        help = "[vibecoded] Number of extra NVENC frames to keep in flight. 0 is lowest latency. Env ALVR_NVENC_DELAY overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 4, step = 1)))]
     #[schema(flag = "steamvr-restart")]
     pub pipeline_delay: u32,
     #[schema(strings(
         display_name = "Surfaces (concurrent frames)",
-        help = "0 = automatic (4). Each surface holds a full RGBA input frame in VRAM; setting 2 or 3 saves VRAM on 4 GB GPUs if NVENC stays stable. Env ALVR_NVENC_SURFACES overrides."
+        help = "[vibecoded] 0 = automatic (4). Each surface holds a full RGBA input frame in VRAM; setting 2 or 3 saves VRAM on 4 GB GPUs if NVENC stays stable. Env ALVR_NVENC_SURFACES overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 8, step = 1)))]
     #[schema(flag = "steamvr-restart")]
@@ -178,28 +178,28 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
 pub struct LinuxEncoderConfig {
     #[schema(strings(
         display_name = "Guard sleep (ms)",
-        help = "Extra sleep before reading textures when writer fences are present. When fences are missing or timed out, at least 3 ms is used. Env ALVR_GUARD_SLEEP_MS overrides."
+        help = "[vibecoded] Extra sleep before reading textures when writer fences are present. When fences are missing or timed out, at least 3 ms is used. Env ALVR_GUARD_SLEEP_MS overrides."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub guard_sleep_ms: u64,
 
     #[schema(strings(
         display_name = "Encoder retry interval (ms)",
-        help = "Cooldown before retrying hardware encoder setup after an initialization or runtime failure. Env ALVR_ENCODER_RETRY_MS overrides."
+        help = "[vibecoded] Cooldown before retrying hardware encoder setup after an initialization or runtime failure. Env ALVR_ENCODER_RETRY_MS overrides."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub retry_interval_ms: u64,
 
     #[schema(strings(
         display_name = "Bitrate reconfigure interval (ms)",
-        help = "Minimum time between forwarding dynamic bitrate changes to NVENC. Limits NVENC rate-control resets. Env ALVR_NVENC_RECONFIG_INTERVAL_MS overrides."
+        help = "[vibecoded] [vibecoded] Minimum time between forwarding dynamic bitrate changes to NVENC. Limits NVENC rate-control resets. Env ALVR_NVENC_RECONFIG_INTERVAL_MS overrides."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub bitrate_reconfig_interval_ms: u64,
 
     #[schema(strings(
         display_name = "Bitrate reconfigure min change (%)",
-        help = "Ignore dynamic bitrate changes smaller than this percentage of the last applied value. Env ALVR_NVENC_RECONFIG_MIN_PCT overrides."
+        help = "[vibecoded] [vibecoded] Ignore dynamic bitrate changes smaller than this percentage of the last applied value. Env ALVR_NVENC_RECONFIG_MIN_PCT overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 50, step = 1)))]
     #[schema(flag = "steamvr-restart")]
@@ -211,48 +211,48 @@ pub struct LinuxEncoderConfig {
 pub struct IntelQuickSyncConfig {
     #[schema(strings(
         display_name = "Unencoded queue depth",
-        help = "Maximum unencoded frames queued for Intel VAAPI before dropping the oldest queued input (never drops encoded P-frames). Env ALVR_INTEL_VAAPI_QUEUE overrides."
+        help = "[vibecoded] Maximum unencoded frames queued for Intel VAAPI before dropping the oldest queued input (never drops encoded P-frames). Env ALVR_INTEL_VAAPI_QUEUE overrides."
     ))]
     #[schema(gui(slider(min = 1, max = 4, step = 1)))]
     pub queue_depth: u64,
 
     #[schema(strings(
         display_name = "Packet wait timeout (ms)",
-        help = "How long to wait for the current frame's finished VAAPI packet (upload ~4ms + HW encode sync). ~12ms recommended with async_depth=1. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
+        help = "[vibecoded] How long to wait for the current frame's finished VAAPI packet (upload ~4ms + HW encode sync). ~12ms recommended with async_depth=1. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 20, step = 1)))]
     pub encode_wait_ms: u64,
 
     #[schema(strings(
         display_name = "Fall back to NVENC on Intel failure",
-        help = "If Intel Quick Sync fails to initialize (missing intel-media-driver, unsupported profile, etc.), automatically use NVENC instead. Env ALVR_INTEL_VAAPI_FALLBACK_NVENC=0|1 overrides."
+        help = "[vibecoded] If Intel Quick Sync fails to initialize (missing intel-media-driver, unsupported profile, etc.), automatically use NVENC instead. Env ALVR_INTEL_VAAPI_FALLBACK_NVENC=0|1 overrides."
     ))]
     pub fallback_to_nvenc: bool,
 
     #[schema(strings(
         display_name = "QSV compression level (speed)",
-        help = "VAAPI compression_level on Intel iHD: 7 = fastest (lowest latency), 1 = higher quality (slower). Env ALVR_INTEL_VAAPI_COMPRESSION overrides."
+        help = "[vibecoded] VAAPI compression_level on Intel iHD: 7 = fastest (lowest latency), 1 = higher quality (slower). Env ALVR_INTEL_VAAPI_COMPRESSION overrides."
     ))]
     #[schema(gui(slider(min = 0, max = 7, step = 1)))]
     pub compression_level: u64,
 
     #[schema(strings(
         display_name = "QSV internal parallelism",
-        help = "FFmpeg VAAPI async_depth (1-4): 1 = encode the exact frame pushed this tick (lowest latency). 2+ adds ~1 extra frame of pipeline latency per unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
+        help = "[vibecoded] FFmpeg VAAPI async_depth (1-4): 1 = encode the exact frame pushed this tick (lowest latency). 2+ adds ~1 extra frame of pipeline latency per unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
     ))]
     #[schema(gui(slider(min = 1, max = 4, step = 1)))]
     pub async_depth: u64,
 
     #[schema(strings(
         display_name = "QSV low-power entrypoint (EncSliceLP)",
-        help = "Use Intel's fixed-function VDEnc low-power encode pipeline (much lower HW encode latency on Alder Lake). Automatically falls back to standard VME entrypoint if driver rejects it. Env ALVR_INTEL_VAAPI_LP_MODE=0|1 overrides."
+        help = "[vibecoded] Use Intel's fixed-function VDEnc low-power encode pipeline (much lower HW encode latency on Alder Lake). Automatically falls back to standard VME entrypoint if driver rejects it. Env ALVR_INTEL_VAAPI_LP_MODE=0|1 overrides."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub low_power: bool,
 
     #[schema(strings(
         display_name = "Drop stale encoded packets on backlog",
-        help = "Off (default = clean freeze/hold): never drop already-encoded P-frames from the output queue, so the headset holds the last good decoded frame cleanly instead of showing broken reference-chain frames until the next IDR. On: prioritize lowest packet age at risk of brief decode glitches. Env ALVR_INTEL_VAAPI_DROP_STALE_PACKETS=0|1 overrides."
+        help = "[vibecoded] Off (default = clean freeze/hold): never drop already-encoded P-frames from the output queue, so the headset holds the last good decoded frame cleanly instead of showing broken reference-chain frames until the next IDR. On: prioritize lowest packet age at risk of brief decode glitches. Env ALVR_INTEL_VAAPI_DROP_STALE_PACKETS=0|1 overrides."
     ))]
     pub drop_stale_packets: bool,
 }
@@ -273,34 +273,16 @@ pub enum ServerUpscalerMode {
 pub struct ServerUpscalerConfig {
     #[schema(strings(
         display_name = "Upscaler algorithm",
-        help = "FSR 1: 2-pass edge-adaptive upscale + RCAS. CAS: 1-pass AMD CAS adaptive scaling + warp (lower latency and GPU cost, softer/different look, tolerates large ratios like 800p well)."
+        help = "[vibecoded] FSR 1: 2-pass edge-adaptive upscale + RCAS. CAS: 1-pass AMD CAS adaptive scaling + warp (lower latency and GPU cost, softer/different look, tolerates large ratios like 800p well)."
     ))]
     pub mode: ServerUpscalerMode,
 
     #[schema(strings(
         display_name = "Upscaler sharpness",
-        help = "FSR 1: RCAS sharpness (100 = maximum, 0 = softest, default 60). CAS: 0-100 maps directly to AMD CAS sharpness (0 = default low ringing, ~40-60 recommended for CAS)."
+        help = "[vibecoded] FSR 1: RCAS sharpness (100 = maximum, 0 = softest, default 60). CAS: 0-100 maps directly to AMD CAS sharpness (0 = default low ringing, ~40-60 recommended for CAS)."
     ))]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
     pub sharpness: u64,
-}
-
-#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
-pub struct FilmGrainConfig {
-    #[schema(strings(
-        display_name = "Film grain amount",
-        help = "Grain strength (0-100). Folded into ALVR's final Vulkan pass on NVIDIA (zero extra passes). Added before video encoding, so encoder spends bitrate coding it; client-side grain would be even more bitrate-efficient."
-    ))]
-    #[schema(flag = "steamvr-restart")]
-    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
-    pub amount: u64,
-
-    #[schema(strings(
-        display_name = "Animate film grain",
-        help = "When enabled, grain pattern changes every frame and strength breathes with sin(time)+2.5 (like the Shadertoy snippet). When off, static fine grain pattern."
-    ))]
-    #[schema(flag = "steamvr-restart")]
-    pub animate: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -351,7 +333,7 @@ pub struct SoftwareEncodingConfig {
     #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "Allow software fallback on failure",
-        help = "Linux only. Fall back to CPU x264 when the hardware encoder fails to initialize. Off by default: x264 can only encode H.264 and causes heavy CPU load, so NVENC failures are reported clearly and retried instead."
+        help = "[vibecoded] Linux only. Fall back to CPU x264 when the hardware encoder fails to initialize. Off by default: x264 can only encode H.264 and causes heavy CPU load, so NVENC failures are reported clearly and retried instead."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub allow_fallback: bool,
@@ -456,12 +438,18 @@ CABAC produces better compression but it's significantly slower and may lead to 
     pub software: SoftwareEncodingConfig,
 
     #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
-    #[schema(strings(display_name = "Linux encoder tuning"))]
+    #[schema(strings(
+        help = "[vibecoded] Added on vibe branch.",
+        display_name = "Linux encoder tuning"
+    ))]
     #[schema(flag = "steamvr-restart")]
     pub linux: LinuxEncoderConfig,
 
     #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
-    #[schema(strings(display_name = "Intel Quick Sync (iGPU) encoder"))]
+    #[schema(strings(
+        help = "[vibecoded] Added on vibe branch.",
+        display_name = "Intel Quick Sync (iGPU) encoder"
+    ))]
     #[schema(flag = "steamvr-restart")]
     pub intel_qsv: IntelQuickSyncConfig,
 }
@@ -852,14 +840,14 @@ pub enum ClientUpscalerMode {
 pub struct ClientEffectsConfig {
     #[schema(strings(
         display_name = "Client upscaler",
-        help = "Upscales decoded stream to native headset swapchain inside ALVR's own shader on the headset (no Meta extension needed). Pair with a LOWER Transcoding view resolution to cut PC encode load and bitrate!"
+        help = "[vibecoded] Upscales decoded stream to native headset swapchain inside ALVR's own shader on the headset (no Meta extension needed). Pair with a LOWER Transcoding view resolution to cut PC encode load and bitrate!"
     ))]
     #[schema(flag = "steamvr-restart")]
     pub upscaler: ClientUpscalerMode,
 
     #[schema(strings(
         display_name = "Upscaler sharpness",
-        help = "SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0. FSR 1: EASU kernel sharpness bias (50 = standard AMD EASU, higher = crisper edges)."
+        help = "[vibecoded] SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0. FSR 1: EASU kernel sharpness bias (50 = standard AMD EASU, higher = crisper edges)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
@@ -867,7 +855,7 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Film grain (post-decode, 0 = off)",
-        help = "Multiplicative film grain applied on headset AFTER decode (zero stream bitrate cost). 0 = off, 50 = classic strength (±0.25 modulation, Shadertoy formula)."
+        help = "[vibecoded] Multiplicative film grain applied on headset AFTER decode (zero stream bitrate cost). 0 = off, 50 = classic strength (±0.25 modulation, Shadertoy formula)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
@@ -875,14 +863,14 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Animate film grain",
-        help = "Animate grain pattern and sin(time)+2.5 strength modulation. Off = static grain pattern."
+        help = "[vibecoded] Animate grain pattern and sin(time)+2.5 strength modulation. Off = static grain pattern."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub film_grain_animate: bool,
 
     #[schema(strings(
         display_name = "Big dark-grain strength (mids/darks, 0 = off)",
-        help = "Adds bigger dark-biased grain clumps for shadows and midtones using your formula. 0 = off, 20 = bigStrength 0.03 (recommended), 100 = 0.15."
+        help = "[vibecoded] Adds bigger dark-biased grain clumps for shadows and midtones. 0 = off; default 3 maps to bigStrength 0.045 (slider N maps to N * 0.015)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
@@ -890,7 +878,7 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Big grain clump size (px)",
-        help = "Clump size in pixels (floor(fragCoord / size) quantization). Default 4 px (try 2-6)."
+        help = "[vibecoded] Clump size in pixels (floor(fragCoord / size) quantization). Default 4 px (try 2-6)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 1, max = 12, step = 1)))]
@@ -898,7 +886,7 @@ pub struct ClientEffectsConfig {
 
     #[schema(strings(
         display_name = "Big grain speed",
-        help = "Time multiplier for big grain (default 1 = 1.0 as in snippet; 10 matches original fine grain speed)."
+        help = "[vibecoded] Time multiplier for big grain (default 1 = 1.0 as in snippet; 10 matches original fine grain speed)."
     ))]
     #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 50, step = 1)))]
@@ -938,24 +926,17 @@ pub struct VideoConfig {
     #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "Encode on Intel iGPU (Quick Sync)",
-        help = "Linux only. Render/compose on NVIDIA, convert to NV12 in RAM and encode on Intel Quick Sync (VAAPI) to free NVIDIA VRAM. H.264/HEVC only; falls back to NVENC automatically on failure (unless fallback disabled). Env ALVR_ENCODER_BACKEND=vaapi-intel|nvenc overrides."
+        help = "[vibecoded] Linux only. Render/compose on NVIDIA, convert to NV12 in RAM and encode on Intel Quick Sync (VAAPI) to free NVIDIA VRAM. H.264/HEVC only; falls back to NVENC automatically on failure (unless fallback disabled). Env ALVR_ENCODER_BACKEND=vaapi-intel|nvenc overrides."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub encode_on_igpu: bool,
 
     #[schema(strings(
         display_name = "Server-side FSR1 upscaling",
-        help = "Linux (NVIDIA render GPU). Spatial FSR1 EASU+RCAS upscale from SteamVR/game render resolution to encode resolution inside ALVR's Vulkan pass. Lower Emulated headset view resolution (or SteamVR render res) below Transcoding view resolution to render fewer game pixels while encoding at full resolution. Env ALVR_SERVER_UPSCALER=fsr1|off and ALVR_UPSCALER_SHARPNESS=0..100 override."
+        help = "[vibecoded] Linux (NVIDIA render GPU). Spatial FSR1 EASU+RCAS upscale from SteamVR/game render resolution to encode resolution inside ALVR's Vulkan pass. Lower Emulated headset view resolution (or SteamVR render res) below Transcoding view resolution to render fewer game pixels while encoding at full resolution. Env ALVR_SERVER_UPSCALER=fsr1|off and ALVR_UPSCALER_SHARPNESS=0..100 override."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub server_upscaling: Switch<ServerUpscalerConfig>,
-
-    #[schema(strings(
-        display_name = "Server film grain filter",
-        help = "Adds procedural film grain on NVIDIA in ALVR's final Vulkan pass before encoding. Env ALVR_FILM_GRAIN=0..100 and ALVR_FILM_GRAIN_ANIMATE=0|1 override."
-    ))]
-    #[schema(flag = "steamvr-restart")]
-    pub film_grain: Switch<FilmGrainConfig>,
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
@@ -1037,7 +1018,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(
         display_name = "Client effects (upscaler + film grain)",
-        help = "Renders inside ALVR's own client StreamRenderer shader (works on Pico). Enable upscaler and optionally lower Video -> Transcoding view resolution so PC encodes fewer pixels while client upscales to native display resolution. Film grain runs after decode (0 bitrate cost). Restart stream/SteamVR after changing."
+        help = "[vibecoded] Renders inside ALVR's own client StreamRenderer shader (works on Pico). Enable upscaler and optionally lower Video -> Transcoding view resolution so PC encodes fewer pixels while client upscales to native display resolution. Film grain runs after decode (0 bitrate cost). Restart stream/SteamVR after changing."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub client_effects: Switch<ClientEffectsConfig>,
@@ -1990,8 +1971,8 @@ pub fn session_settings_default() -> SettingsDefault {
                     sharpness: 50,
                     film_grain: 0,
                     film_grain_animate: true,
-                    big_grain_strength: 20,
-                    big_grain_size: 4,
+                    big_grain_strength: 3,
+                    big_grain_size: 3,
                     big_grain_speed: 1,
                 },
             },
@@ -2059,13 +2040,6 @@ pub fn session_settings_default() -> SettingsDefault {
                         variant: ServerUpscalerModeDefaultVariant::Fsr1,
                     },
                     sharpness: 60,
-                },
-            },
-            film_grain: SwitchDefault {
-                enabled: false,
-                content: FilmGrainConfigDefault {
-                    amount: 20,
-                    animate: true,
                 },
             },
             encoder_config: EncoderConfigDefault {

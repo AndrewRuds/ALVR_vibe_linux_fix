@@ -186,15 +186,6 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             Switch::Enabled(cfg) => cfg.sharpness as i64,
             Switch::Disabled => 60,
         },
-        m_enableFilmGrain: matches!(video.film_grain, Switch::Enabled(_)),
-        m_filmGrainAmount: match &video.film_grain {
-            Switch::Enabled(cfg) => (cfg.amount as f32 / 100.0) * 0.10,
-            Switch::Disabled => 0.0,
-        },
-        m_filmGrainAnimate: match &video.film_grain {
-            Switch::Enabled(cfg) => cfg.animate,
-            Switch::Disabled => true,
-        },
         m_intelVaapiQueueDepth: video.encoder_config.intel_qsv.queue_depth as i64,
         m_intelVaapiEncodeWaitMs: video.encoder_config.intel_qsv.encode_wait_ms as i64,
         m_intelVaapiFallbackNvenc: video.encoder_config.intel_qsv.fallback_to_nvenc,

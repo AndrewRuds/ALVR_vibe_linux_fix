@@ -386,11 +386,22 @@ fn postFsr1(srcUVin: vec2f, sharpPct: f32) -> vec3f {
     return clamp(pix, vec3f(0.0), vec3f(1.0));
 }
 
-fn postFilmNoise(uv: vec2f, phaseTime: f32) -> f32 {
-    let x = (uv.x + 4.0) * (uv.y + 4.0) * phaseTime;
-    let m13 = x % 13.0;
-    let m123 = x % 123.0;
-    return ((m13 + 1.0) * (m123 + 1.0)) % 0.01 - 0.005;
+// Integer lowbias32 hash -> uniform [-0.5, 0.5] noise. No sin(), no periodic mod(x,13)/mod(x,123)
+// lattice, so it never creates moving/rotating moire beats or periodic pixel-grid aliasing flicker.
+fn postHashU32(xIn: u32) -> u32 {
+    var x = xIn;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+fn postWhiteNoise(cellX: u32, cellY: u32, seed: u32) -> f32 {
+    let h = postHashU32(cellX ^ postHashU32(cellY ^ postHashU32(seed)));
+    let u01 = f32(h >> 8u) * (1.0 / 16777216.0);
+    return u01 - 0.5;
 }
 
 @fragment
@@ -495,31 +506,25 @@ fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> 
         alpha = mask;
     }
 
+    let grainSeed = u32(post.post2.y);
     if post.post0.z > 0.0 {
-        // Multiplicative mod-based grain (user's shader, without the center debug line):
-        // post.post0.z = strength (e.g. 50 -> +/-0.25 modulation).
-        let guv = frag_pos.xy / max(post.post1.zw, vec2f(1.0));
-        var tPhase = 7.3;
-        if post.post0.w > 0.5 {
-            tPhase = (post.post2.x * 10.0) % 64.0;
-        }
-        let x = (guv.x + 4.0) * (guv.y + 4.0) * tPhase;
-        let m13 = x % 13.0;
-        let m123 = x % 123.0;
-        let g = ((m13 + 1.0) * (m123 + 1.0)) % 0.01 - 0.005;
-        let factor = 1.0 - g * post.post0.z;
+        // Multiplicative fine grain per screen pixel (same amplitude scale: g in [-0.005, 0.005]).
+        let cx = u32(max(frag_pos.x, 0.0));
+        let cy = u32(max(frag_pos.y, 0.0));
+        let g = postWhiteNoise(cx, cy, grainSeed) * 0.01; // [-0.005, +0.005]
+        let factor = 1.0 + g * post.post0.z;
         color = clamp(color * vec3f(factor), vec3f(0.0), vec3f(1.0));
     }
 
     if post.post3.y > 0.0 {
-        // Bigger dark-biased grain clumps for shadows and midtones (user's formula).
+        // Bigger dark-biased grain clumps for shadows and midtones (user's formula),
+        // one independent uniform noise value per quantized clump cell.
         let bigSize = max(post.post3.x, 1.0);
         let bigStrength = post.post3.y;
-        let dstSz = max(post.post1.zw, vec2f(1.0));
-        let bigUV = (floor(frag_pos.xy / bigSize) * bigSize) / dstSz;
-        let bigPhase = (post.post2.x * post.post3.z) % 64.0;
-        let raw = postFilmNoise(bigUV, bigPhase);
-        let n = (raw + 0.005) * 100.0;
+        let bigCellX = u32(max(floor(frag_pos.x / bigSize), 0.0));
+        let bigCellY = u32(max(floor(frag_pos.y / bigSize), 0.0));
+        let raw = postWhiteNoise(bigCellX, bigCellY, grainSeed ^ 0x9e3779b9u); // [-0.5, 0.5]
+        let n = raw + 0.5; // 0..1, matching original (raw + 0.005) * 100.0
         let darkN = (n - 0.38) * 1.8;
         let luma = dot(color, vec3f(0.299, 0.587, 0.114));
         let w = 1.0 - smoothstep(0.35, 0.85, luma);

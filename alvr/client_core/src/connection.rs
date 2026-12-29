@@ -152,8 +152,6 @@ fn connection_pipeline(
         }
     };
 
-    let disconnect_notif = Arc::new(Condvar::new());
-
     // Never hold ctx.state write lock across the pipeline: worker threads read it
     // via is_streaming(). Use short write guards instead.
     *ctx.state.write() = ConnectionState::Connecting;
@@ -275,6 +273,13 @@ fn connection_pipeline(
 
     ctx.video_frame_metadata_queue.lock().clear();
 
+    *ctx.control_sender.lock() = Some(control_sender);
+    *ctx.tracking_sender.lock() = Some(tracking_sender);
+    *ctx.statistics_sender.lock() = Some(statistics_sender);
+    // Set Streaming BEFORE spawning workers so their `while is_streaming(&ctx)` loops
+    // never observe the earlier `Connecting` state and exit immediately on startup.
+    *ctx.state.write() = ConnectionState::Streaming;
+
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         move || {
@@ -343,8 +348,6 @@ fn connection_pipeline(
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")
                 }
             }
-            // Ensure main teardown loop wakes even if thread exits for another reason.
-            *ctx.state.write() = ConnectionState::Disconnecting;
         }
     });
 
@@ -429,7 +432,6 @@ fn connection_pipeline(
     let control_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             let mut keepalive_deadline = Instant::now();
 
@@ -471,10 +473,6 @@ fn connection_pipeline(
                     battery_deadline = Instant::now() + Duration::from_secs(5);
                 }
             }
-
-            // Notify main poll loop via shared state on exit.
-            *ctx.state.write() = ConnectionState::Disconnecting;
-            disconnect_notif.notify_one();
         }
     });
 
@@ -555,9 +553,6 @@ fn connection_pipeline(
         }
     });
 
-    *ctx.control_sender.lock() = Some(control_sender);
-    *ctx.tracking_sender.lock() = Some(tracking_sender);
-    *ctx.statistics_sender.lock() = Some(statistics_sender);
     if let Switch::Enabled(filter_level) = settings.extra.logging.client_log_report_level {
         *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
             sender: log_channel_sender,
@@ -566,8 +561,6 @@ fn connection_pipeline(
         });
     }
     event_queue.lock().push_back(streaming_start_event);
-
-    *ctx.state.write() = ConnectionState::Streaming;
 
     dbg_connection!("connection_pipeline: Unlock streams");
 

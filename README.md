@@ -7,6 +7,19 @@
 Stream VR games from your PC to your headset over Wi-Fi.  
 This is a fork of [ALVR](https://github.com/polygraphene/ALVR).
 
+## Vibecoded patch notes (this branch)
+
+ALVR didn't work well on my setup (Arch Linux on a laptop with NVIDIA RTX 3050 Ti 4 GB + Intel iGPU), so I vibecoded a patch. Added options in dashboard hover hints are tagged `[vibecoded]`. Detailed knobs and env overrides: [`LINUX_4GB_TUNING.md`](LINUX_4GB_TUNING.md).
+
+Features — what each adds and for what:
+- **Intel Quick Sync (iGPU) encoder backend** — encodes H.264/HEVC on Intel Quick Sync (VAAPI, low-power `EncSliceLP` mode with VME fallback) while rendering/composing on NVIDIA: frees ~350–600 MB of 4 GB VRAM and cuts PC encode latency/load.
+- **NVENC latency & 4 GB resilience tuning** — zero pipeline delay, real timestamps, surface count options, dynamic bitrate without NVENC encoder resets, opt-in x264 fallback, automatic NVENC retry after failures: fewer reset stutters and less VRAM pressure.
+- **Server spatial upscalers (FSR 1 or AMD CAS)** — upscales lower SteamVR/game render resolution to encode resolution on NVIDIA in ALVR's Vulkan pass before encoding (NVENC and QSV, no client rebuild).
+- **Client upscalers (FSR 1 / SGSR / AMD CAS)** — decodes a smaller stream and upscales on the headset GPU to native OpenXR resolution: less PC encode/upload time, lower bitrate, sharp edges.
+- **Client film grain (post-decode, fine + big dark/mid clumps)** — adds atmosphere and microdetail to upscaled lower-res images with **zero stream bitrate cost**, using non-periodic integer noise and 24 Hz grain refresh (no moiré/aliasing flicker).
+- **Client post-sharpening fix for Pico / non-Meta headsets** — runs `Client-side post-processing` sharpening inside ALVR's own client shader and updates live via `RealTimeConfig` (stock build only used Meta's OpenXR extension).
+- **Black-screen / drop / reconnect fixes** — VAAPI surface pool and readback memory fixes, IDR preservation on drops, correct stereo compose/staging extents, and TCP EOF + client teardown fixes so clients auto-reconnect after server shutdown/timeout.
+
 ### Direct download (latest version):
 ### [Windows Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_windows.zip) | [Linux Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_linux.tar.gz)
 

@@ -342,23 +342,6 @@ public:
         return true;
     }
 
-    static float settingsGrainAmount() {
-        auto const* s = Settings_Instance();
-        float amount = s->m_enableFilmGrain ? s->m_filmGrainAmount : 0.f;
-        if (const char* envG = std::getenv("ALVR_FILM_GRAIN"); envG != nullptr) {
-            double pct = std::clamp(atof(envG), 0.0, 100.0);
-            amount = float(pct / 100.0 * 0.10);
-        }
-        return amount;
-    }
-
-    static bool settingsGrainAnimate() {
-        if (const char* envA = std::getenv("ALVR_FILM_GRAIN_ANIMATE"); envA != nullptr) {
-            return atoi(envA) != 0;
-        }
-        return Settings_Instance()->m_filmGrainAnimate;
-    }
-
     void initEncoding() {
         alvr::logBuildStamp("encoder-init");
         auto& vkCtx = ctx();
@@ -524,10 +507,6 @@ public:
             return false;
         }
         auto const tStart = std::chrono::steady_clock::now();
-        float grainAmount = settingsGrainAmount();
-        bool grainAnimate = settingsGrainAnimate();
-        renderer.get().grainAmount = grainAmount;
-        renderer.get().grainAnimate = grainAnimate;
         renderer.get().warpParams = warp;
         updateFoveationCenters(targetTimestampNs);
         std::vector<render::ComposeLayer> compose;

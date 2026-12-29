@@ -124,9 +124,6 @@ struct Settings {
     bool m_enableServerUpscaler;
     long long m_serverUpscalerMode;
     long long m_serverUpscalerSharpness;
-    bool m_enableFilmGrain;
-    float m_filmGrainAmount;
-    bool m_filmGrainAnimate;
     long long m_intelVaapiQueueDepth;
     long long m_intelVaapiEncodeWaitMs;
     bool m_intelVaapiFallbackNvenc;

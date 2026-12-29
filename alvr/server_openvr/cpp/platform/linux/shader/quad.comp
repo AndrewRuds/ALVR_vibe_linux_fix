@@ -16,11 +16,6 @@ layout (push_constant) uniform Rewarp {
     vec4 leftTans;
     vec4 rightTans;
     uint enabled;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-    vec4 dims;
-    vec4 grain; // byte offset 128: x=amount, y=seed, z=animate, w=time
 } pc;
 
 vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
@@ -51,11 +46,5 @@ void main()
     }
 
     vec4 res = texture(in_img, npos);
-    if (pc.grain.x > 0.0) {
-        vec2 guv = (vec2(pos) + 0.5) / vec2(imageSize(out_img));
-        float n = fract(sin(dot(guv, vec2(12.9898, 78.233)) * 2.0 + pc.grain.y) * 43758.5453);
-        float mult = pc.grain.z > 0.5 ? (sin(pc.grain.w) + 2.5) : 2.5;
-        res.rgb = clamp(res.rgb + (n - 0.5) * (pc.grain.x * mult), 0.0, 1.0);
-    }
     imageStore(out_img, pos, res);
 }

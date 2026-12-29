@@ -370,9 +370,9 @@ impl StreamContext {
             // Post-decode multiplicative grain strength (0 = off; direct Shadertoy strength).
             p.grain_amount = ce.film_grain as f32;
             p.grain_animate = ce.film_grain_animate;
-            // Big dark-biased grain clumps: map 0-100 -> bigStrength 0.0-0.15 (20 = 0.03).
+            // Big dark-biased grain clumps: slider N -> bigStrength N * 0.015 (default 3 -> 0.045).
             p.big_grain_size = ce.big_grain_size as f32;
-            p.big_grain_strength = (ce.big_grain_strength as f32) * 0.0015;
+            p.big_grain_strength = (ce.big_grain_strength as f32) * 0.015;
             p.big_grain_speed = ce.big_grain_speed as f32;
         }
 
