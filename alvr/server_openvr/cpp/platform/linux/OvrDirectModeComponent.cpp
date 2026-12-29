@@ -10,6 +10,7 @@
 
 #include "OvrDirectModeComponent.h"
 
+#include "EnvConfig.hpp"
 #include "alvr_server/Logger.h"
 #include "alvr_server/include/openvr_math.h"
 #include <cmath>
@@ -25,6 +26,22 @@
 // slot is close to its next writer.
 constexpr double JobAgeLimitFrames = 1.5;
 
+// Cooldown, in ms, before retrying encoder creation after a failure when no
+// setting or environment override supplies one.
+constexpr long long DefaultEncoderRetryMs = 1500;
+
+// Fallback guard sleep, in ms, used only when writer fences were unavailable or
+// timed out (so no fence already proved the writer finished).
+constexpr long long FallbackNoFenceGuardSleepMs = 3;
+
+static long long EncoderRetryIntervalMs() {
+    long long configured = Settings_Instance()->m_linuxRetryIntervalMs;
+    return std::max(
+        100LL,
+        alvr::envInt("ALVR_ENCODER_RETRY_MS", configured > 0 ? configured : DefaultEncoderRetryMs)
+    );
+}
+
 // Consecutive writer-fence poll timeouts before the GPU wait disarms for the
 // session, so a permanently wedged writer degrades the stream once instead of
 // taxing every frame.
@@ -36,13 +53,6 @@ constexpr uint32_t GpuWaitDisarmThreshold = 30;
 // here or it wedges SteamVR's frame loop through the worker built to keep it
 // free.
 constexpr int64_t GpuWaitPollCapFrames = 2;
-
-// Guard sleep before render, ms. The compositor's own scene writes carry only
-// detached pre-signaled placeholder fences, so the GPU-side fence wait cannot
-// see them; this bounds how fresh such a write can be when the read starts.
-// Runs on the worker, so it costs pipeline depth, not compositor-thread
-// budget.
-constexpr int GuardSleepMs = 4;
 
 // The negotiated refresh rate expressed as a frame period.
 static std::chrono::nanoseconds frameInterval() {
@@ -184,6 +194,29 @@ void OvrDirectModeComponent::DrainPendingJob() {
 }
 
 void OvrDirectModeComponent::EncodeWorkerLoop() {
+    auto lastDropLog = std::chrono::steady_clock::now();
+    auto logDropsIfDue = [&]() {
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastDropLog < std::chrono::seconds(5)) {
+            return;
+        }
+        lastDropLog = now;
+        uint64_t const mailbox = m_dropMailboxOverwrite.exchange(0, std::memory_order_relaxed);
+        uint64_t const age = m_dropAgeLimit.exchange(0, std::memory_order_relaxed);
+        uint64_t const staleGen = m_dropStaleGeneration.exchange(0, std::memory_order_relaxed);
+        uint64_t const noPacket = m_dropNoPacket.exchange(0, std::memory_order_relaxed);
+        if (mailbox + age + staleGen + noPacket > 0) {
+            Warn(
+                "Encode worker drops (last 5s): mailbox_overwrite=%llu age_limit=%llu "
+                "stale_generation=%llu no_packet=%llu\n",
+                (unsigned long long)mailbox,
+                (unsigned long long)age,
+                (unsigned long long)staleGen,
+                (unsigned long long)noPacket
+            );
+        }
+    };
+
     while (true) {
         FrameJob job;
         {
@@ -201,11 +234,15 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
         );
         if (std::chrono::steady_clock::now() - job.enqueueTime > ageLimit) {
             closeWaitFds(job.waitFds);
+            m_dropAgeLimit.fetch_add(1, std::memory_order_relaxed);
+            logDropsIfDue();
             continue;
         }
 
-        // Bounded gate on the writer's fences, before the encoder lock. On
-        // timeout close the fds and present unguarded instead of wedging.
+        // Bounded gate on the writer's fences, before the encoder lock. Once a
+        // sync_file has signalled, its memory writes are complete, so the fd can
+        // be closed instead of imported again as a Vulkan semaphore below.
+        bool fencesReady = false;
         if (job.waitFds[0] >= 0 || job.waitFds[1] >= 0) {
             bool dropFds = m_gpuWaitPollDisarmed;
             if (!dropFds) {
@@ -222,14 +259,17 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 auto const deadline = std::chrono::steady_clock::now() + capNs;
                 bool allSignaled = false;
                 while (!allSignaled) {
-                    int remainingMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          deadline - std::chrono::steady_clock::now()
-                    )
-                                          .count();
-                    if (remainingMs < 0) {
+                    int64_t const remainingNs
+                        = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              deadline - std::chrono::steady_clock::now()
+                          )
+                              .count();
+                    if (remainingNs <= 0) {
                         break;
                     }
-                    if (poll(pfds, count, remainingMs) <= 0) {
+                    // Round up so sub-ms remainders do not busy-spin poll(0).
+                    int const timeoutMs = static_cast<int>((remainingNs + 999999) / 1000000);
+                    if (poll(pfds, count, timeoutMs) <= 0) {
                         break;
                     }
                     allSignaled = true;
@@ -241,13 +281,19 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 }
                 if (allSignaled) {
                     m_gpuWaitConsecTimeouts = 0;
+                    fencesReady = true;
                 } else {
                     dropFds = true;
-                    if (++m_gpuWaitConsecTimeouts >= GpuWaitDisarmThreshold) {
+                    uint32_t const disarmThreshold = static_cast<uint32_t>(std::max(
+                        0LL,
+                        alvr::envInt("ALVR_FENCE_DISARM_THRESHOLD", GpuWaitDisarmThreshold)
+                    ));
+                    ++m_gpuWaitConsecTimeouts;
+                    if (disarmThreshold > 0 && m_gpuWaitConsecTimeouts >= disarmThreshold) {
                         m_gpuWaitPollDisarmed = true;
                         Info(
                             "Encode worker: writer fences timed out %u frames in a row; "
-                            "GPU wait disarmed for this session\n",
+                            "GPU wait disarmed until next encoder rebuild\n",
                             m_gpuWaitConsecTimeouts
                         );
                     }
@@ -257,16 +303,32 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 closeWaitFds(job.waitFds);
             }
         }
+        // Close any remaining (already signalled) fence fds; job.waitFds become -1.
+        closeWaitFds(job.waitFds);
 
-        if (GuardSleepMs > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(GuardSleepMs));
+        long long guardSleepMs;
+        if (fencesReady) {
+            guardSleepMs = std::max(
+                0LL,
+                alvr::envInt("ALVR_GUARD_SLEEP_MS", Settings_Instance()->m_linuxGuardSleepMs)
+            );
+        } else {
+            long long const noFenceDefault
+                = std::max<long long>(FallbackNoFenceGuardSleepMs, Settings_Instance()->m_linuxGuardSleepMs);
+            guardSleepMs = std::max(
+                0LL, alvr::envInt("ALVR_NO_FENCE_GUARD_SLEEP_MS", noFenceDefault)
+            );
+        }
+        if (guardSleepMs > 0) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(guardSleepMs * 1000000LL));
         }
 
         try {
             std::lock_guard<std::mutex> encLock(m_encMutex);
 
             if (job.generation != m_encGeneration) {
-                closeWaitFds(job.waitFds);
+                m_dropStaleGeneration.fetch_add(1, std::memory_order_relaxed);
+                logDropsIfDue();
                 continue;
             }
 
@@ -302,21 +364,32 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 }
             }
 
-            enc.present(job.leftIdx, job.rightIdx, stampTimestampNs, warpParams, job.waitFds);
+            std::vector<alvr::LayerRef> layerRefs;
+            bool const composeLayers = PrepareLayers(job, layerRefs);
+            bool const sent = enc.present(
+                job.leftIdx,
+                job.rightIdx,
+                stampTimestampNs,
+                warpParams,
+                job.waitFds,
+                composeLayers ? &layerRefs : nullptr
+            );
+            if (!sent) {
+                m_dropNoPacket.fetch_add(1, std::memory_order_relaxed);
+            }
         } catch (std::exception const& e) {
             // An exception escaping a thread's start function is
-            // std::terminate, which takes vrserver with it. Same recovery as
-            // the compositor-thread paths: log, tear the encoder down, go
-            // idle until the next client connect.
-            // The job's fds may be partially consumed by the throw point, so
-            // they are deliberately not closed here.
-            Error("Encode worker: %s. Tearing down encoder and going idle.\n", e.what());
+            // std::terminate, which takes vrserver with it. Hand recovery to the
+            // compositor thread via RetryPending so the encoder is rebuilt after
+            // a cooldown instead of staying dead until client reconnect.
+            Warn("Encode worker: %s. Scheduling automatic encoder rebuild.\n", e.what());
             std::lock_guard<std::mutex> encLock(m_encMutex);
             // The try block's lock released when the exception left it, so a
             // rebuild may have swapped the encoder in between. A moved
             // generation means this failure belongs to an encoder that no
             // longer exists; leave the new one alone.
             if (job.generation != m_encGeneration) {
+                logDropsIfDue();
                 continue;
             }
             m_encGeneration++;
@@ -327,8 +400,9 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 // std::terminate this handler exists to prevent.
                 Error("Encode worker: teardown also failed: %s\n", e2.what());
             }
-            m_encoderState = EncoderState::Idle;
+            m_encoderState = EncoderState::RetryPending;
         }
+        logDropsIfDue();
     }
 }
 
@@ -345,6 +419,13 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pSwapTextureSetDesc->nHeight,
         pSwapTextureSetDesc->nSampleCount
     );
+
+    // Report an empty set unless every texture is created; the flags are
+    // ours to fill in and were left uninitialized before.
+    pOutSwapTextureSet->unTextureFlags = 0;
+    for (auto& handle : pOutSwapTextureSet->rSharedTextureHandles) {
+        handle = 0;
+    }
 
     ProcessResource* processResource = new ProcessResource();
     processResource->textDesc = *pSwapTextureSetDesc;
@@ -381,14 +462,17 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             &myHandle
         );
 
-        uint64_t ipcHandle = 0;
-        vr::VRIPCResourceManager()->RefResource(myHandle, &ipcHandle);
-
         if (!success) {
             Error("VRCIPCResourceManager: Failed to create shared texture\n");
             CleanupProcessResource(processResource);
+            for (auto& handle : pOutSwapTextureSet->rSharedTextureHandles) {
+                handle = 0;
+            }
             return;
         }
+
+        uint64_t ipcHandle = 0;
+        vr::VRIPCResourceManager()->RefResource(myHandle, &ipcHandle);
 
         int fd = 0;
         auto ret = vr::VRIPCResourceManager()->ReceiveSharedFd(ipcHandle, &fd);
@@ -396,6 +480,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             Error("Failed to get fd for texture\n");
             vr::VRIPCResourceManager()->UnrefResource(myHandle);
             CleanupProcessResource(processResource);
+            for (auto& handle : pOutSwapTextureSet->rSharedTextureHandles) {
+                handle = 0;
+            }
             return;
         }
 
@@ -444,6 +531,14 @@ void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
 }
 
 void OvrDirectModeComponent::CleanupProcessResource(ProcessResource* processResource) {
+    {
+        std::lock_guard<std::mutex> lock(m_evictMutex);
+        for (int i = 0; i < 3; i++) {
+            if (processResource->sharedHandles[i]) {
+                m_pendingEvictions.push_back(processResource->sharedHandles[i]);
+            }
+        }
+    }
     for (int i = 0; i < 3; i++) {
         if (processResource->sharedHandles[i]) {
             vr::VRIPCResourceManager()->UnrefResource(processResource->sharedHandles[i]);
@@ -469,6 +564,12 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find(sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
+            // A set this component does not hold (already destroyed, e.g.
+            // while SteamVR shuts down). Leaving the index unset hands the
+            // compositor an uninitialized value to index its set with.
+            if (pIndices) {
+                (*pIndices)[eye] = 0;
+            }
             continue;
         }
         auto& idx = m_swapchainIndices[it->second.first];
@@ -523,6 +624,11 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
+    int const layerCount = std::min(m_submitLayer, MAX_LAYERS);
+    if (layerCount != m_loggedLayerCount) {
+        Info("SteamVR is submitting %d layer(s) per frame\n", layerCount);
+        m_loggedLayerCount = layerCount;
+    }
     m_submitLayer = 0;
 
     switch (m_encoderState.load()) {
@@ -533,6 +639,24 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         m_encGeneration++;
         enc.shutdown();
         layer0Texts.fill(0);
+        m_nextEncoderRetry = std::chrono::steady_clock::time_point {};
+        m_gpuWaitConsecTimeouts = 0;
+        m_gpuWaitPollDisarmed = false;
+        m_encoderState = EncoderState::Streaming;
+        break;
+    }
+    case EncoderState::RetryPending: {
+        DrainPendingJob();
+        std::lock_guard<std::mutex> encLock(m_encMutex);
+        m_encGeneration++;
+        try {
+            enc.shutdown();
+        } catch (std::exception const& e) {
+            Error("Retry teardown failed: %s\n", e.what());
+        }
+        layer0Texts.fill(0);
+        m_nextEncoderRetry = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(EncoderRetryIntervalMs());
         m_encoderState = EncoderState::Streaming;
         break;
     }
@@ -552,6 +676,10 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         return;
     case EncoderState::Streaming:
         break;
+    }
+
+    if (std::chrono::steady_clock::now() < m_nextEncoderRetry) {
+        return;
     }
 
     std::optional<u32> leftIdx;
@@ -624,9 +752,12 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 .width = desc.nWidth,
                 .height = desc.nHeight,
             },
+            // The stream size negotiated with the headset, not the size
+            // SteamVR renders at: the two differ when the emulated headset
+            // resolution is changed, and the headset only decodes the first.
             .outputExtent {
-                .width = settings->m_recommendedTargetWidth,
-                .height = settings->m_recommendedTargetHeight,
+                .width = settings->m_renderWidth,
+                .height = settings->m_renderHeight,
             },
             .inputImgFds = fds,
         };
@@ -638,25 +769,96 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         m_encGeneration++;
 
         try {
-            enc.createImages(rendererCI);
-            enc.initEncoding();
+            bool replaced = false;
+            try {
+                replaced = enc.tryReplaceInputs(rendererCI);
+            } catch (std::exception const& e) {
+                // The fds may be partly consumed; dup fresh ones for the full rebuild.
+                Warn("Swapping in new textures failed (%s), rebuilding the encoder\n", e.what());
+                for (u32 i = 0; i < 3; ++i) {
+                    rendererCI.inputImgFds[i] = dup(leftIt->second.first->fds[i]);
+                    rendererCI.inputImgFds[i + 3] = dup(rightIt->second.first->fds[i]);
+                }
+            }
+            if (replaced) {
+                Info("Swapped in new %ux%u textures, encoder kept\n", desc.nWidth, desc.nHeight);
+            } else {
+                Info(
+                    "Full encoder rebuild on texture change: input %ux%u -> output %ux%u fmt=%u\n",
+                    desc.nWidth,
+                    desc.nHeight,
+                    rendererCI.outputExtent.width,
+                    rendererCI.outputExtent.height,
+                    desc.nFormat
+                );
+                alvr::appendBuildStampFile("OvrDirectMode full encoder rebuild on texture change");
+                enc.createImages(rendererCI);
+                enc.initEncoding();
+            }
+            m_nextEncoderRetry = std::chrono::steady_clock::time_point {};
         } catch (std::exception const& e) {
-            Error(
-                "Could not set up the encoder: %s. Staying idle until the next client connect.\n",
+            Warn(
+                "Could not set up the encoder: %s. Retrying automatically after cooldown.\n",
                 e.what()
             );
-            enc.shutdown();
+            std::string what = e.what();
+            if (what.find("OutOfDeviceMemory") != std::string::npos
+                || what.find("Cannot allocate memory") != std::string::npos
+                || what.find("allocate memory") != std::string::npos
+                || what.find("CUDA device") != std::string::npos) {
+                Warn(
+                    "The GPU is probably out of video memory. SteamVR renders at %ux%u per eye; "
+                    "lower the emulated headset resolution, the transcoding resolution or the "
+                    "SteamVR render resolution.\n",
+                    desc.nWidth,
+                    desc.nHeight
+                );
+            }
+            try {
+                enc.shutdown();
+            } catch (std::exception const& teardownError) {
+                Error("Encoder teardown after setup failure also failed: %s\n", teardownError.what());
+            }
             layer0Texts.fill(0);
-            m_encoderState = EncoderState::Idle;
+            m_nextEncoderRetry = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(EncoderRetryIntervalMs());
+            m_encoderState = EncoderState::Streaming;
         }
 
         // We'll get em next time
         return;
     }
 
-    // TODO: Merge layers or something
-
     FrameJob job {};
+    // Every submitted layer, so the worker can compose them like the Windows
+    // renderer does: the first opaque, the rest alpha blended over it, each
+    // sampled within its bounds and rotated into the first layer's view.
+    {
+        auto const& base = m_submitLayers[0][0].mHmdPose.m;
+        job.layerCount = (uint32_t)layerCount;
+        for (int i = 0; i < layerCount; ++i) {
+            auto& layer = job.layers[i];
+            layer.left = m_submitLayers[i][0].hTexture;
+            layer.right = m_submitLayers[i][1].hTexture;
+            layer.boundsL = m_submitLayers[i][0].bounds;
+            layer.boundsR = m_submitLayers[i][1].bounds;
+
+            // R_i^T * R_0 from the rotation parts of the world-from-head poses.
+            auto const& pose = m_submitLayers[i][0].mHmdPose.m;
+            for (int c = 0; c < 3; ++c) {
+                for (int r = 0; r < 3; ++r) {
+                    float v = 0.f;
+                    for (int k = 0; k < 3; ++k) {
+                        v += pose[k][r] * base[k][c];
+                    }
+                    layer.rotation[c * 3 + r] = v;
+                    if (std::fabs(v - (r == c ? 1.f : 0.f)) > 1e-5f) {
+                        layer.rotated = true;
+                    }
+                }
+            }
+        }
+    }
     job.leftIdx = leftIdx.value();
     job.rightIdx = rightIdx.value();
     job.targetTimestampNs = m_targetTimestampNs;
@@ -691,11 +893,121 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // never be waited on, so close them here.
         if (m_jobPending) {
             closeWaitFds(m_job.waitFds);
+            m_dropMailboxOverwrite.fetch_add(1, std::memory_order_relaxed);
         }
         m_job = job;
         m_jobPending = true;
     }
     m_jobCv.notify_one();
+}
+
+bool OvrDirectModeComponent::PrepareLayers(FrameJob const& job, std::vector<alvr::LayerRef>& out) {
+    // Drop imports of destroyed sets first, so their memory goes back
+    // before anything new is imported.
+    std::vector<uint64_t> evictions;
+    {
+        std::lock_guard<std::mutex> lock(m_evictMutex);
+        evictions.swap(m_pendingEvictions);
+    }
+    if (!evictions.empty()) {
+        enc.evictLayerImages(evictions);
+        for (auto key : evictions) {
+            m_failedLayerImports.erase(key);
+        }
+    }
+
+    auto fullBounds = [](vr::VRTextureBounds_t const& b) {
+        return b.uMin == 0.f && b.vMin == 0.f && b.uMax == 1.f && b.vMax == 1.f;
+    };
+    if (job.layerCount == 0
+        || (job.layerCount == 1 && fullBounds(job.layers[0].boundsL)
+            && fullBounds(job.layers[0].boundsR))) {
+        return false;
+    }
+
+    // Per-eye view tangents for rotating layers into the first one's view.
+    float tans[2][4] = {};
+    bool tansValid = false;
+    {
+        std::unique_lock<std::mutex> lock(m_viewParamsMutex);
+        if (m_viewParamsValid) {
+            for (int e = 0; e < 2; ++e) {
+                auto const& fov = m_viewParams[e].fov;
+                tans[e][0] = tanf(fov.left);
+                tans[e][1] = tanf(fov.right);
+                tans[e][2] = tanf(fov.up);
+                tans[e][3] = tanf(fov.down);
+            }
+            tansValid = tans[0][1] != tans[0][0] && tans[1][1] != tans[1][0]
+                && tans[0][2] != tans[0][3] && tans[1][2] != tans[1][3];
+        }
+    }
+
+    auto ensureImported = [&](vr::SharedTextureHandle_t handle) {
+        if (handle == 0 || enc.hasLayerImage(handle) || m_failedLayerImports.count(handle)) {
+            return;
+        }
+        int fd = -1;
+        SwapTextureSetDesc_t desc {};
+        {
+            std::lock_guard<std::mutex> lock(m_presentMutex);
+            auto it = m_handleMap.find(handle);
+            if (it != m_handleMap.end()) {
+                fd = dup(it->second.first->fds[it->second.second]);
+                desc = it->second.first->textDesc;
+            }
+        }
+        if (fd < 0) {
+            return;
+        }
+        try {
+            enc.importLayerImage(
+                handle, fd, vk::Format(desc.nFormat), vk::Extent2D { desc.nWidth, desc.nHeight }
+            );
+        } catch (std::exception const& e) {
+            m_failedLayerImports.insert(handle);
+            Error(
+                "Could not import a layer texture (%s); that layer will not be shown\n", e.what()
+            );
+        }
+    };
+
+    auto toArray = [](vr::VRTextureBounds_t const& b, float out[4]) {
+        out[0] = b.uMin;
+        out[1] = b.vMin;
+        out[2] = b.uMax;
+        out[3] = b.vMax;
+    };
+
+    out.clear();
+    for (uint32_t i = 0; i < job.layerCount; ++i) {
+        auto const& layer = job.layers[i];
+        alvr::LayerRef ref;
+        if (i > 0) {
+            ensureImported(layer.left);
+            ensureImported(layer.right);
+            ref.left = layer.left;
+            ref.right = layer.right;
+        }
+        toArray(layer.boundsL, ref.params.boundsL);
+        toArray(layer.boundsR, ref.params.boundsR);
+        if (layer.rotated && tansValid) {
+            for (int c = 0; c < 3; ++c) {
+                float* col = c == 0 ? ref.params.rotCol0
+                    : c == 1        ? ref.params.rotCol1
+                                    : ref.params.rotCol2;
+                col[0] = layer.rotation[c * 3 + 0];
+                col[1] = layer.rotation[c * 3 + 1];
+                col[2] = layer.rotation[c * 3 + 2];
+                col[3] = 0.f;
+            }
+            memcpy(ref.params.tansL, tans[0], sizeof(tans[0]));
+            memcpy(ref.params.tansR, tans[1], sizeof(tans[1]));
+            ref.params.warp = 1;
+        }
+        out.push_back(ref);
+    }
+    return true;
 }
 
 void OvrDirectModeComponent::PostPresent(const Throttling_t* pThrottling) {

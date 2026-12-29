@@ -41,6 +41,14 @@ struct FoveationUniforms {
 }
 @group(0) @binding(2) var<uniform> foveation: FoveationUniforms;
 
+struct PostUniforms {
+    post0: vec4f, // x: upscaler_mode (0=off,1=sgsr,2=cas), y: sharpness, z: grain_amount, w: grain_animate
+    post1: vec4f, // x: srcW, y: srcH, z: dstW, w: dstH
+    post2: vec4f, // x: time_s, y: seed, z: extra_sharpen, w: unused
+    post3: vec4f, // x: big_grain_size, y: big_grain_strength, z: big_grain_speed, w: unused
+};
+@group(0) @binding(3) var<uniform> post: PostUniforms;
+
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
@@ -56,8 +64,355 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return result;
 }
 
+fn srcDimsF() -> vec2f {
+    return vec2f(textureDimensions(stream_texture));
+}
+
+fn postLoadSrc(p: vec2i, dims: vec2f) -> vec3f {
+    let hi = vec2i(i32(dims.x) - 1, i32(dims.y) - 1);
+    let c = clamp(p, vec2i(0, 0), hi);
+    return textureLoad(stream_texture, c, 0).rgb;
+}
+
+fn postLumaG(c: vec3f) -> f32 {
+    return c.g;
+}
+
+// SGSR v1 luma directional filter using explicit 12-tap coordinates (no gather swizzle dependence).
+fn postSgsr(srcUVin: vec2f, sharpnessParam: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(srcUVin, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let srcPos = uv * dims - 0.5;
+    let baseF = floor(srcPos);
+    let pl = srcPos - baseF;
+    let base = vec2i(baseF);
+
+    let baseColor = textureSampleLevel(stream_texture, stream_sampler, uv, 0.0).rgb;
+
+    let bL = postLumaG(postLoadSrc(base + vec2i(0, -1), dims));
+    let cL = postLumaG(postLoadSrc(base + vec2i(1, -1), dims));
+    let eL = postLumaG(postLoadSrc(base + vec2i(-1, 0), dims));
+    let fL = postLumaG(postLoadSrc(base + vec2i(0, 0), dims));
+    let gL = postLumaG(postLoadSrc(base + vec2i(1, 0), dims));
+    let hL = postLumaG(postLoadSrc(base + vec2i(2, 0), dims));
+    let iL = postLumaG(postLoadSrc(base + vec2i(-1, 1), dims));
+    let jL = postLumaG(postLoadSrc(base + vec2i(0, 1), dims));
+    let kL = postLumaG(postLoadSrc(base + vec2i(1, 1), dims));
+    let lL = postLumaG(postLoadSrc(base + vec2i(2, 1), dims));
+    let nL = postLumaG(postLoadSrc(base + vec2i(0, 2), dims));
+    let oL = postLumaG(postLoadSrc(base + vec2i(1, 2), dims));
+
+    let edgeVote = abs(gL - fL) + abs(gL - jL) + abs(hL - kL) + abs(fL - cL);
+    if edgeVote < (4.0 / 255.0) {
+        return baseColor;
+    }
+
+    // Gradient direction in texel space.
+    var dir = vec2f(1.0, 0.0);
+    let gx = 0.5 * ((gL - eL) + (kL - iL));
+    let gy = 0.5 * ((jL - bL) + (lL - cL));
+    let len2 = gx * gx + gy * gy;
+    if len2 > 1e-6 {
+        dir = vec2f(gx, gy) * inverseSqrt(len2);
+    }
+
+    let mean = 0.25 * (fL + gL + jL + kL);
+    let centerDelta = baseColor.g - mean;
+    let bl = bL - mean;
+    let cl = cL - mean;
+    let el = eL - mean;
+    let fl = fL - mean;
+    let gl = gL - mean;
+    let hl = hL - mean;
+    let il = iL - mean;
+    let jl = jL - mean;
+    let kl = kL - mean;
+    let ll = lL - mean;
+    let nl = nL - mean;
+    let ol = oL - mean;
+
+    let sum = abs(bl) + abs(cl) + abs(el) + abs(fl) + abs(gl) + abs(hl)
+        + abs(il) + abs(jl) + abs(kl) + abs(ll) + abs(nl) + abs(ol) + abs(centerDelta);
+    let sumSafe = max(sum, 1e-4);
+    let sumMean = 10.14185 / sumSafe;
+    let stdA = sumMean * sumMean;
+    let data = vec3f(stdA, dir.x, dir.y);
+
+    // 12 taps at integer offsets from base; off = tapPos - fragmentPos = offset - pl.
+    var aWY = weightY(-pl.x, -1.0 - pl.y, bl, data);
+    aWY += weightY(1.0 - pl.x, -1.0 - pl.y, cl, data);
+    aWY += weightY(-1.0 - pl.x, -pl.y, el, data);
+    aWY += weightY(-pl.x, -pl.y, fl, data);
+    aWY += weightY(1.0 - pl.x, -pl.y, gl, data);
+    aWY += weightY(2.0 - pl.x, -pl.y, hl, data);
+    aWY += weightY(-1.0 - pl.x, 1.0 - pl.y, il, data);
+    aWY += weightY(-pl.x, 1.0 - pl.y, jl, data);
+    aWY += weightY(1.0 - pl.x, 1.0 - pl.y, kl, data);
+    aWY += weightY(2.0 - pl.x, 1.0 - pl.y, ll, data);
+    aWY += weightY(-pl.x, 2.0 - pl.y, nl, data);
+    aWY += weightY(1.0 - pl.x, 2.0 - pl.y, ol, data);
+
+    var denom = aWY.x;
+    if abs(denom) < 1e-4 {
+        denom = 1e-4;
+    }
+    let finalY = aWY.y / denom;
+    let minY = min(min(min(fl, gl), min(jl, kl)), centerDelta);
+    let maxY = max(max(max(fl, gl), max(jl, kl)), centerDelta);
+
+    var deltaY = clamp(sharpnessParam * finalY, minY, maxY) - centerDelta;
+    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
+    return clamp(baseColor + vec3f(deltaY), vec3f(0.0), vec3f(1.0));
+}
+
+// AMD CAS scaling filter (explicit texel coordinates, green-channel weights as in default CAS_SLOW=off).
+fn postCasScale(srcUVin: vec2f, sharpness01: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(srcUVin, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let ppFull = uv * dims - 0.5;
+    let fp = floor(ppFull);
+    let pp = ppFull - fp;
+    let sp = vec2i(fp);
+
+    let a = postLoadSrc(sp + vec2i(-1, -1), dims);
+    let b = postLoadSrc(sp + vec2i(0, -1), dims);
+    let c = postLoadSrc(sp + vec2i(1, -1), dims);
+    let d = postLoadSrc(sp + vec2i(2, -1), dims);
+    let e = postLoadSrc(sp + vec2i(-1, 0), dims);
+    let f = postLoadSrc(sp + vec2i(0, 0), dims);
+    let g = postLoadSrc(sp + vec2i(1, 0), dims);
+    let h = postLoadSrc(sp + vec2i(2, 0), dims);
+    let i = postLoadSrc(sp + vec2i(-1, 1), dims);
+    let j = postLoadSrc(sp + vec2i(0, 1), dims);
+    let k = postLoadSrc(sp + vec2i(1, 1), dims);
+    let l = postLoadSrc(sp + vec2i(2, 1), dims);
+    let n = postLoadSrc(sp + vec2i(0, 2), dims);
+    let o = postLoadSrc(sp + vec2i(1, 2), dims);
+
+    let mnfG = min(min(min(b.g, e.g), min(f.g, g.g)), j.g);
+    let mxfG = max(max(max(b.g, e.g), max(f.g, g.g)), j.g);
+    let mngG = min(min(min(c.g, f.g), min(g.g, h.g)), k.g);
+    let mxgG = max(max(max(c.g, f.g), max(g.g, h.g)), k.g);
+    let mnjG = min(min(min(f.g, i.g), min(j.g, k.g)), n.g);
+    let mxjG = max(max(max(f.g, i.g), max(j.g, k.g)), n.g);
+    let mnkG = min(min(min(g.g, j.g), min(k.g, l.g)), o.g);
+    let mxkG = max(max(max(g.g, j.g), max(k.g, l.g)), o.g);
+
+    let ampfG = sqrt(clamp(min(mnfG, 1.0 - mxfG) / max(mxfG, 1e-5), 0.0, 1.0));
+    let ampgG = sqrt(clamp(min(mngG, 1.0 - mxgG) / max(mxgG, 1e-5), 0.0, 1.0));
+    let ampjG = sqrt(clamp(min(mnjG, 1.0 - mxjG) / max(mxjG, 1e-5), 0.0, 1.0));
+    let ampkG = sqrt(clamp(min(mnkG, 1.0 - mxkG) / max(mxkG, 1e-5), 0.0, 1.0));
+
+    let peak = -1.0 / mix(8.0, 5.0, clamp(sharpness01, 0.0, 1.0));
+    let wf = ampfG * peak;
+    let wg = ampgG * peak;
+    let wj = ampjG * peak;
+    let wk = ampkG * peak;
+
+    var s = (1.0 - pp.x) * (1.0 - pp.y);
+    var t = pp.x * (1.0 - pp.y);
+    var u = (1.0 - pp.x) * pp.y;
+    var v = pp.x * pp.y;
+
+    let thinB = 1.0 / 32.0;
+    s *= 1.0 / max(thinB + (mxfG - mnfG), 1e-4);
+    t *= 1.0 / max(thinB + (mxgG - mngG), 1e-4);
+    u *= 1.0 / max(thinB + (mxjG - mnjG), 1e-4);
+    v *= 1.0 / max(thinB + (mxkG - mnkG), 1e-4);
+
+    let qbe = wf * s;
+    let qch = wg * t;
+    let qf = wg * t + wj * u + s;
+    let qg = wf * s + wk * v + t;
+    let qj = wf * s + wk * v + u;
+    let qk = wg * t + wj * u + v;
+    let qin = wj * u;
+    let qlo = wk * v;
+
+    let rcpWG = 1.0 / max(2.0 * qbe + 2.0 * qch + 2.0 * qin + 2.0 * qlo + qf + qg + qj + qk, 1e-4);
+    let pix = (b * qbe + e * qbe + c * qch + h * qch
+        + i * qin + n * qin + l * qlo + o * qlo
+        + f * qf + g * qg + j * qj + k * qk) * rcpWG;
+    return clamp(pix, vec3f(0.0), vec3f(1.0));
+}
+
+fn postCasSharpen(uvIn: vec2f, strength: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(uvIn, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let stepUV = 1.0 / dims;
+    let c = textureSampleLevel(stream_texture, stream_sampler, uv, 0.0).rgb;
+    let b = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(0.0, -1.0) * stepUV, 0.0).rgb;
+    let d = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(-1.0, 0.0) * stepUV, 0.0).rgb;
+    let f = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(1.0, 0.0) * stepUV, 0.0).rgb;
+    let h = textureSampleLevel(stream_texture, stream_sampler, uv + vec2f(0.0, 1.0) * stepUV, 0.0).rgb;
+    let blur = (b + d + f + h) * 0.25;
+    let outC = c + (c - blur) * (strength * 2.0);
+    let mn = min(c, min(min(b, d), min(f, h)));
+    let mx = max(c, max(max(b, d), max(f, h)));
+    return clamp(clamp(outC, mn, mx), vec3f(0.0), vec3f(1.0));
+}
+
+// FSR 1 EASU helpers (value-returning to avoid ptr<function> inout syntax).
+// AMD EASU math ported from ffx_fsr1.h (MIT, AMD).
+fn postEasuTap(acc: vec4f, off: vec2f, dir: vec2f, len: vec2f, lob: f32, clp: f32, c: vec3f) -> vec4f {
+    var v = vec2f((off.x * dir.x) + (off.y * dir.y), (off.x * (-dir.y)) + (off.y * dir.x));
+    v *= len;
+    var d2 = min(v.x * v.x + v.y * v.y, clp);
+    var wB = (2.0 / 5.0) * d2 - 1.0;
+    var wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);
+    let w = wB * wA;
+    return vec4f(acc.xyz + c * w, acc.w + w);
+}
+
+fn postEasuSet(
+    dl: vec3f,
+    pp: vec2f,
+    biS: bool,
+    biT: bool,
+    biU: bool,
+    biV: bool,
+    lA: f32,
+    lB: f32,
+    lC: f32,
+    lD: f32,
+    lE: f32,
+) -> vec3f {
+    var dir = dl.xy;
+    var len = dl.z;
+    var w = 0.0;
+    if biS { w = (1.0 - pp.x) * (1.0 - pp.y); }
+    if biT { w = pp.x * (1.0 - pp.y); }
+    if biU { w = (1.0 - pp.x) * pp.y; }
+    if biV { w = pp.x * pp.y; }
+
+    let dc = lD - lC;
+    let cb = lC - lB;
+    var lenX = 1.0 / max(max(abs(dc), abs(cb)), 1e-6);
+    let dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+
+    let ec = lE - lC;
+    let ca = lC - lA;
+    var lenY = 1.0 / max(max(abs(ec), abs(ca)), 1e-6);
+    let dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+
+    return vec3f(dir.x, dir.y, len);
+}
+
+fn postFsr1(srcUVin: vec2f, sharpPct: f32) -> vec3f {
+    let dims = srcDimsF();
+    let uv = clamp(srcUVin, vec2f(0.5) / dims, vec2f(1.0) - vec2f(0.5) / dims);
+    let srcPos = uv * dims - 0.5;
+    let fp = floor(srcPos);
+    let pp = srcPos - fp;
+    let base = vec2i(fp);
+
+    let bC = postLoadSrc(base + vec2i(0, -1), dims);
+    let cC = postLoadSrc(base + vec2i(1, -1), dims);
+    let eC = postLoadSrc(base + vec2i(-1, 0), dims);
+    let fC = postLoadSrc(base + vec2i(0, 0), dims);
+    let gC = postLoadSrc(base + vec2i(1, 0), dims);
+    let hC = postLoadSrc(base + vec2i(2, 0), dims);
+    let iC = postLoadSrc(base + vec2i(-1, 1), dims);
+    let jC = postLoadSrc(base + vec2i(0, 1), dims);
+    let kC = postLoadSrc(base + vec2i(1, 1), dims);
+    let lC = postLoadSrc(base + vec2i(2, 1), dims);
+    let nC = postLoadSrc(base + vec2i(0, 2), dims);
+    let oC = postLoadSrc(base + vec2i(1, 2), dims);
+
+    let bL = bC.b * 0.5 + (bC.r * 0.5 + bC.g);
+    let cL = cC.b * 0.5 + (cC.r * 0.5 + cC.g);
+    let eL = eC.b * 0.5 + (eC.r * 0.5 + eC.g);
+    let fL = fC.b * 0.5 + (fC.r * 0.5 + fC.g);
+    let gL = gC.b * 0.5 + (gC.r * 0.5 + gC.g);
+    let hL = hC.b * 0.5 + (hC.r * 0.5 + hC.g);
+    let iL = iC.b * 0.5 + (iC.r * 0.5 + iC.g);
+    let jL = jC.b * 0.5 + (jC.r * 0.5 + jC.g);
+    let kL = kC.b * 0.5 + (kC.r * 0.5 + kC.g);
+    let lL = lC.b * 0.5 + (lC.r * 0.5 + lC.g);
+    let nL = nC.b * 0.5 + (nC.r * 0.5 + nC.g);
+    let oL = oC.b * 0.5 + (oC.r * 0.5 + oC.g);
+
+    var dl = vec3f(0.0);
+    dl = postEasuSet(dl, pp, true, false, false, false, bL, eL, fL, gL, jL);
+    dl = postEasuSet(dl, pp, false, true, false, false, cL, fL, gL, hL, kL);
+    dl = postEasuSet(dl, pp, false, false, true, false, fL, iL, jL, kL, nL);
+    dl = postEasuSet(dl, pp, false, false, false, true, gL, jL, kL, lL, oL);
+    var dir = dl.xy;
+    var len = dl.z;
+
+    let dir2 = dot(dir, dir);
+    let zro = dir2 < (1.0 / 32768.0);
+    let dirR = select(inverseSqrt(max(dir2, 1e-12)), 1.0, zro);
+    dir = select(dir * dirR, vec2f(1.0, 0.0), zro);
+
+    len = len * 0.5;
+    len *= len;
+    let stretch = (dir.x * dir.x + dir.y * dir.y) / max(max(abs(dir.x), abs(dir.y)), 1e-6);
+    let len2 = vec2f(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    // sharpPct 50 -> 1.0 (standard AMD EASU lobe), higher -> tighter/crisper kernel.
+    let lobScale = 0.5 + clamp(sharpPct, 0.0, 100.0) / 100.0;
+    let lob = clamp((0.5 + ((0.25 - 0.04) - 0.5) * len) * lobScale, 0.12, 0.6);
+    let clp = 1.0 / max(lob, 1e-4);
+
+    let min4 = min(min(min(fC, gC), min(jC, kC)), min(eC, iC));
+    let max4 = max(max(max(fC, gC), max(jC, kC)), max(eC, iC));
+
+    var acc = vec4f(0.0);
+    acc = postEasuTap(acc, vec2f(0.0, -1.0) - pp, dir, len2, lob, clp, bC);
+    acc = postEasuTap(acc, vec2f(1.0, -1.0) - pp, dir, len2, lob, clp, cC);
+    acc = postEasuTap(acc, vec2f(-1.0, 1.0) - pp, dir, len2, lob, clp, iC);
+    acc = postEasuTap(acc, vec2f(0.0, 1.0) - pp, dir, len2, lob, clp, jC);
+    acc = postEasuTap(acc, vec2f(0.0, 0.0) - pp, dir, len2, lob, clp, fC);
+    acc = postEasuTap(acc, vec2f(-1.0, 0.0) - pp, dir, len2, lob, clp, eC);
+    acc = postEasuTap(acc, vec2f(1.0, 1.0) - pp, dir, len2, lob, clp, kC);
+    acc = postEasuTap(acc, vec2f(2.0, 1.0) - pp, dir, len2, lob, clp, lC);
+    acc = postEasuTap(acc, vec2f(2.0, 0.0) - pp, dir, len2, lob, clp, hC);
+    acc = postEasuTap(acc, vec2f(1.0, 0.0) - pp, dir, len2, lob, clp, gC);
+    acc = postEasuTap(acc, vec2f(1.0, 2.0) - pp, dir, len2, lob, clp, oC);
+    acc = postEasuTap(acc, vec2f(0.0, 2.0) - pp, dir, len2, lob, clp, nC);
+
+    let pix = min(max4, max(min4, acc.xyz * (1.0 / max(acc.w, 1e-5))));
+    return clamp(pix, vec3f(0.0), vec3f(1.0));
+}
+
+// Smooth 2D value noise on rotated integer lattices: organic film-like clumps with no
+// hyperbolic product lines, no %0.01 contour seams, and no periodic moire lattices.
+fn postHash2(ix: u32, iy: u32, seed: u32) -> f32 {
+    var h = (ix * 0x9e3779b9u) ^ (iy * 0x85ebca6bu) ^ (seed * 0xc2b2ae35u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return f32(h >> 8u) * (1.0 / 16777216.0); // 0..1
+}
+
+fn postValueNoise2(p: vec2f, seed: u32) -> f32 {
+    let ip = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f); // smooth Hermite interpolation (no blocky cells)
+    let x0 = u32(ip.x + 4096.0);
+    let y0 = u32(ip.y + 4096.0);
+    let a = postHash2(x0, y0, seed);
+    let b = postHash2(x0 + 1u, y0, seed);
+    let c = postHash2(x0, y0 + 1u, seed);
+    let d = postHash2(x0 + 1u, y0 + 1u, seed);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 @fragment
-fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> @location(0) vec4f {
     var corrected_uv = uv;
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
@@ -114,10 +469,21 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     }
 
     var color: vec3f;
-    if ENABLE_UPSCALING {
+    let pmode = i32(post.post0.x + 0.5);
+    if pmode == 1 {
+        color = postSgsr(corrected_uv, post.post0.y);
+    } else if pmode == 2 {
+        color = postCasScale(corrected_uv, post.post0.y);
+    } else if pmode == 3 {
+        color = postFsr1(corrected_uv, post.post0.y);
+    } else if ENABLE_UPSCALING {
         color = sgsr(vec4f(corrected_uv.x, corrected_uv.y, 0.0, 0.0), upscale_source_resolution).xyz;
     } else {
         color = textureSample(stream_texture, stream_sampler, corrected_uv).rgb;
+    }
+
+    if post.post2.z > 0.0 {
+        color = postCasSharpen(corrected_uv, post.post2.z);
     }
 
     if ENABLE_SRGB_CORRECTION {
@@ -145,6 +511,40 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         // Note: because of this calculation, we require premultiplied alpha option in the XR layer
         color = max(color * mask, vec3f(0.0));
         alpha = mask;
+    }
+
+    var grainSeed = 0u;
+    if post.post0.w > 0.5 {
+        grainSeed = u32(post.post2.y);
+    }
+    if post.post0.z > 0.0 {
+        // Fine film grain: 2 rotated incommensurate value-noise octaves (~1.5 px and ~0.63 px granules),
+        // fixed spatial scale (never sweeps pixel Nyquist), smooth Hermite clumps -> zero stretch lines.
+        let px = frag_pos.xy;
+        let rot1 = vec2f(px.x * 0.764842 - px.y * 0.644218, px.x * 0.644218 + px.y * 0.764842) / 1.5;
+        let rot2 = vec2f(px.x * 0.453596 - px.y * 0.891207, px.x * 0.891207 + px.y * 0.453596) / 1.5;
+        let n1 = postValueNoise2(rot1, grainSeed);
+        let n2 = postValueNoise2(rot2 * 2.37 + vec2f(19.3, 7.7), grainSeed ^ 0x51ed270bu);
+        let n = n1 * 0.65 + n2 * 0.35; // 0..1
+        let g = (0.5 - n) * 0.01; // [-0.005, +0.005] -> same slider intensity scale as before
+        let factor = 1.0 - g * post.post0.z;
+        color = clamp(color * vec3f(factor), vec3f(0.0), vec3f(1.0));
+    }
+
+    if post.post3.y > 0.0 {
+        // Bigger dark-biased grain clumps for shadows and midtones: smooth clump field of bigSize-px
+        // granules on a rotated lattice (no hard square grid or stretch lines), user's exact darkN/luma math.
+        let bigSize = max(post.post3.x, 1.0);
+        let bigStrength = post.post3.y;
+        let pb = frag_pos.xy / bigSize;
+        let rotB = vec2f(pb.x * 0.939373 - pb.y * 0.342898, pb.x * 0.342898 + pb.y * 0.939373);
+        let nb = 0.7 * postValueNoise2(rotB + vec2f(13.7, 41.3), grainSeed ^ 0xa3c59ac3u)
+            + 0.3 * postValueNoise2(rotB * 2.13 + vec2f(7.1, 3.3), grainSeed ^ 0x5bd1e995u);
+        let n = clamp(nb, 0.0, 1.0); // 0..1
+        let darkN = (n - 0.38) * 1.8;
+        let luma = dot(color, vec3f(0.299, 0.587, 0.114));
+        let w = 1.0 - smoothstep(0.35, 0.85, luma);
+        color = clamp(color * (1.0 - darkN * bigStrength * w) - darkN * bigStrength * 0.35 * w, vec3f(0.0), vec3f(1.0));
     }
 
     return vec4f(color, alpha);

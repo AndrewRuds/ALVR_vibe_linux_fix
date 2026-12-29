@@ -14,6 +14,9 @@
 #include "bindings.h"
 #include "driverlog.h"
 #include "openvr_driver_wrap.h"
+#ifdef __linux__
+#include "platform/linux/EnvConfig.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -196,6 +199,16 @@ const unsigned char* FFR_SHADER_COMP_SPV_PTR;
 unsigned int FFR_SHADER_COMP_SPV_LEN;
 const unsigned char* RGBTOYUV420_SHADER_COMP_SPV_PTR;
 unsigned int RGBTOYUV420_SHADER_COMP_SPV_LEN;
+const unsigned char* COMPOSE_SHADER_COMP_SPV_PTR;
+unsigned int COMPOSE_SHADER_COMP_SPV_LEN;
+const unsigned char* NV12_READBACK_SHADER_COMP_SPV_PTR;
+unsigned int NV12_READBACK_SHADER_COMP_SPV_LEN;
+const unsigned char* FSR1_EASU_COMP_SPV_PTR;
+unsigned int FSR1_EASU_COMP_SPV_LEN;
+const unsigned char* FSR1_RCAS_WARP_COMP_SPV_PTR;
+unsigned int FSR1_RCAS_WARP_COMP_SPV_LEN;
+const unsigned char* CAS_SCALE_WARP_COMP_SPV_PTR;
+unsigned int CAS_SCALE_WARP_COMP_SPV_LEN;
 
 const char* g_sessionPath;
 const char* g_driverRootDir;
@@ -214,6 +227,10 @@ void CppInit(bool earlyHmdInitialization, Settings settings) {
     g_settings = settings;
 
     load_debug_privilege();
+
+#ifdef __linux__
+    alvr::logBuildStamp("cpp-init");
+#endif
 }
 
 void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {

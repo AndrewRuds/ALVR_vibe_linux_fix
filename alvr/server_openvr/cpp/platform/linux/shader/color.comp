@@ -12,6 +12,24 @@ layout (constant_id = 4) const float saturation = 0.;
 layout (constant_id = 5) const float gamma = 0.;
 layout (constant_id = 6) const float sharpening = 0.;
 
+// Same warp push-constant prefix as quad.comp. Folded into this pass so enabling
+// colour correction or PC sharpening does not disable rotational reprojection.
+layout (push_constant) uniform Rewarp {
+    mat4 rotation;
+    vec4 leftTans;
+    vec4 rightTans;
+    uint enabled;
+} pc;
+
+vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
+{
+    vec4 tans = isRightEye ? pc.rightTans : pc.leftTans;
+    vec3 ray = vec3(mix(tans.x, tans.y, eyeUV.x), mix(tans.z, tans.w, eyeUV.y), -1.);
+    vec3 src = mat3(pc.rotation) * ray;
+    vec2 ndc = src.xy / -src.z;
+    return vec2((ndc.x - tans.x) / (tans.y - tans.x), (ndc.y - tans.z) / (tans.w - tans.z));
+}
+
 vec3 GetSharpenNeighborComponent(vec2 uv, float xoff, float yoff)
 {
     const float sharpenNeighbourWeight = -sharpening / 8.;
@@ -23,14 +41,29 @@ vec3 blendLighten(vec3 base, vec3 blend)
     return vec3(max(base.r, blend.r), max(base.g, blend.g), max(base.b, blend.b));
 }
 
-// https://forum.unity.com/threads/hue-saturation-brightness-contrast-shader.260649/
 void main()
 {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-    vec2 uv = (vec2(pos) + 0.5f) / imageSize(out_img);
+    vec2 npos = (vec2(pos) + 0.5f) / imageSize(out_img);
+    vec2 uv = npos;
+    vec2 texel = 1. / vec2(textureSize(in_img, 0));
 
-    const float DX = 1. / renderWidth;
-    const float DY = 1. / renderHeight;
+    if (pc.enabled != 0) {
+        bool isRightEye = npos.x > 0.5;
+        vec2 eyeUV = vec2(npos.x * 2. - float(isRightEye), npos.y);
+        eyeUV = WarpEyeUV(eyeUV, isRightEye);
+        // Repack into this eye's half of the shared texture, clamped half a
+        // texel inside it so filtering never bleeds across the stereo seam.
+        vec2 srcUV = vec2(eyeUV.x * .5 + float(isRightEye) * .5, eyeUV.y);
+        vec2 lo = vec2(float(isRightEye) * .5 + .5 * texel.x, .5 * texel.y);
+        vec2 hi = vec2(.5 + float(isRightEye) * .5 - .5 * texel.x, 1. - .5 * texel.y);
+        uv = clamp(srcUV, lo, hi);
+    }
+
+    // Offsets are in texture space around the warped UV so the sharpening kernel
+    // stays a local filter and adapts to dynamic input texture sizes.
+    const float DX = texel.x;
+    const float DY = texel.y;
 
     // sharpening
     vec3 pixel = texture(in_img, uv).rgb * (sharpening + 1.);
@@ -44,7 +77,7 @@ void main()
     pixel += GetSharpenNeighborComponent(uv, -DX, 0);
 
     pixel += brightness; // brightness
-    pixel = (pixel - 0.5) * contrast + 0.5f; // contast
+    pixel = (pixel - 0.5) * contrast + 0.5f; // contrast
     pixel = blendLighten(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(saturation)), pixel); // saturation + lighten only
 
     pixel = clamp(pixel, 0., 1.);

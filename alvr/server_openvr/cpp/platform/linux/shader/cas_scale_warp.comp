@@ -1,0 +1,152 @@
+// AMD FidelityFX Contrast Adaptive Sharpening (CAS) scaling filter + ALVR head-pose warp.
+// CAS math ported from GPUOpen FidelityFX-CAS ffx_cas.h (MIT License, Copyright AMD),
+// default non-packed scaling path (CAS_SLOW / CAS_BETTER_DIAGONALS undefined: green weights).
+//
+// Single-pass alternative to FSR1: upscales and sharpens directly from the source
+// stereo image into the encode output image with warp folded in (no intermediate
+// full-resolution RGBA image, fewer passes, lower latency).
+// CAS supports up to 4x area scaling (e.g. 1280x720 -> 1920x1080 is 2.25x area).
+
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout (binding = 0) uniform sampler2D in_img;
+layout (binding = 1, rgba8) uniform writeonly image2D out_img;
+
+// casSharpness: 0.0 = default (lower ringing) .. 1.0 = maximum sharpness (higher ringing).
+layout (constant_id = 0) const float casSharpness = 0.6;
+
+layout (push_constant) uniform Params {
+    mat4 rotation;
+    vec4 leftTans;
+    vec4 rightTans;
+    uint enabled;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    vec4 dims; // byte offset 112: x=inW, y=inH, z=outW, w=outH
+} pc;
+
+vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
+{
+    vec4 tans = isRightEye ? pc.rightTans : pc.leftTans;
+    vec3 ray = vec3(mix(tans.x, tans.y, eyeUV.x), mix(tans.z, tans.w, eyeUV.y), -1.);
+    vec3 src = mat3(pc.rotation) * ray;
+    vec2 ndc = src.xy / -src.z;
+    return vec2((ndc.x - tans.x) / (tans.y - tans.x), (ndc.y - tans.z) / (tans.w - tans.z));
+}
+
+vec3 casTap(ivec2 p, int xMin, int xMax, int yMax) {
+    p.x = clamp(p.x, xMin, max(xMin, xMax));
+    p.y = clamp(p.y, 0, max(0, yMax));
+    return texelFetch(in_img, p, 0).rgb;
+}
+
+float min5(float a, float b, float c, float d, float e) {
+    return min(min(min(a, b), min(c, d)), e);
+}
+float max5(float a, float b, float c, float d, float e) {
+    return max(max(max(a, b), max(c, d)), e);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    float inW = pc.dims.x;
+    float inH = pc.dims.y;
+    float outW = pc.dims.z;
+    float outH = pc.dims.w;
+    ivec2 outDim = imageSize(out_img);
+    if (ip.x >= outDim.x || ip.y >= outDim.y || float(ip.x) >= outW || float(ip.y) >= outH) {
+        return;
+    }
+
+    vec2 npos = (vec2(ip) + 0.5) / vec2(outW, outH);
+    bool rightEye = npos.x > 0.5;
+    vec2 srcUV = npos;
+    if (pc.enabled != 0) {
+        vec2 eyeUV = vec2(npos.x * 2.0 - float(rightEye), npos.y);
+        eyeUV = WarpEyeUV(eyeUV, rightEye);
+        srcUV = vec2(eyeUV.x * 0.5 + float(rightEye) * 0.5, eyeUV.y);
+    }
+
+    // Continuous position in input texel space. When unwarped (srcUV = (ip+0.5)/out),
+    // this equals official CAS const0 mapping ip*(in/out) + (0.5*in/out - 0.5).
+    vec2 ppFull = srcUV * vec2(inW, inH) - 0.5;
+    vec2 fp = floor(ppFull);
+    vec2 pp = ppFull - fp;
+    ivec2 sp = ivec2(fp);
+
+    int halfW = int(inW * 0.5);
+    int xMin = rightEye ? halfW : 0;
+    int xMax = rightEye ? (int(inW) - 1) : (halfW - 1);
+    int yMax = int(inH) - 1;
+
+    vec3 a = casTap(sp + ivec2(-1, -1), xMin, xMax, yMax);
+    vec3 b = casTap(sp + ivec2( 0, -1), xMin, xMax, yMax);
+    vec3 c = casTap(sp + ivec2( 1, -1), xMin, xMax, yMax);
+    vec3 d = casTap(sp + ivec2( 2, -1), xMin, xMax, yMax);
+    vec3 e = casTap(sp + ivec2(-1,  0), xMin, xMax, yMax);
+    vec3 f = casTap(sp + ivec2( 0,  0), xMin, xMax, yMax);
+    vec3 g = casTap(sp + ivec2( 1,  0), xMin, xMax, yMax);
+    vec3 h = casTap(sp + ivec2( 2,  0), xMin, xMax, yMax);
+    vec3 i = casTap(sp + ivec2(-1,  1), xMin, xMax, yMax);
+    vec3 j = casTap(sp + ivec2( 0,  1), xMin, xMax, yMax);
+    vec3 k = casTap(sp + ivec2( 1,  1), xMin, xMax, yMax);
+    vec3 l = casTap(sp + ivec2( 2,  1), xMin, xMax, yMax);
+    vec3 n = casTap(sp + ivec2( 0,  2), xMin, xMax, yMax);
+    vec3 o = casTap(sp + ivec2( 1,  2), xMin, xMax, yMax);
+
+    // CAS_SLOW undefined -> green weights only (identical to reference default).
+    float mnfG = min5(b.g, e.g, f.g, g.g, j.g);
+    float mxfG = max5(b.g, e.g, f.g, g.g, j.g);
+    float mngG = min5(c.g, f.g, g.g, h.g, k.g);
+    float mxgG = max5(c.g, f.g, g.g, h.g, k.g);
+    float mnjG = min5(f.g, i.g, j.g, k.g, n.g);
+    float mxjG = max5(f.g, i.g, j.g, k.g, n.g);
+    float mnkG = min5(g.g, j.g, k.g, l.g, o.g);
+    float mxkG = max5(g.g, j.g, k.g, l.g, o.g);
+
+    float ampfG = clamp(min(mnfG, 1.0 - mxfG) / max(mxfG, 1e-5), 0.0, 1.0);
+    float ampgG = clamp(min(mngG, 1.0 - mxgG) / max(mxgG, 1e-5), 0.0, 1.0);
+    float ampjG = clamp(min(mnjG, 1.0 - mxjG) / max(mxjG, 1e-5), 0.0, 1.0);
+    float ampkG = clamp(min(mnkG, 1.0 - mxkG) / max(mxkG, 1e-5), 0.0, 1.0);
+
+    ampfG = sqrt(ampfG);
+    ampgG = sqrt(ampgG);
+    ampjG = sqrt(ampjG);
+    ampkG = sqrt(ampkG);
+
+    float peak = -1.0 / mix(8.0, 5.0, clamp(casSharpness, 0.0, 1.0));
+    float wf = ampfG * peak;
+    float wg = ampgG * peak;
+    float wj = ampjG * peak;
+    float wk = ampkG * peak;
+
+    float s = (1.0 - pp.x) * (1.0 - pp.y);
+    float t = pp.x * (1.0 - pp.y);
+    float u = (1.0 - pp.x) * pp.y;
+    float v = pp.x * pp.y;
+
+    const float thinB = 1.0 / 32.0;
+    s *= 1.0 / (thinB + (mxfG - mnfG));
+    t *= 1.0 / (thinB + (mxgG - mngG));
+    u *= 1.0 / (thinB + (mxjG - mnjG));
+    v *= 1.0 / (thinB + (mxkG - mnkG));
+
+    float qbe = wf * s;
+    float qch = wg * t;
+    float qf = wg * t + wj * u + s;
+    float qg = wf * s + wk * v + t;
+    float qj = wf * s + wk * v + u;
+    float qk = wg * t + wj * u + v;
+    float qin = wj * u;
+    float qlo = wk * v;
+
+    float rcpWG = 1.0 / max(2.0 * qbe + 2.0 * qch + 2.0 * qin + 2.0 * qlo + qf + qg + qj + qk, 1e-5);
+    vec3 pix = (b * qbe + e * qbe + c * qch + h * qch
+              + i * qin + n * qin + l * qlo + o * qlo
+              + f * qf + g * qg + j * qj + k * qk) * rcpWG;
+
+    pix = clamp(pix, 0.0, 1.0);
+    imageStore(out_img, ip, vec4(pix, 1.0));
+}

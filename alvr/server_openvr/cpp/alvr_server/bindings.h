@@ -120,6 +120,17 @@ struct Settings {
     float m_sharpening;
 
     int m_codec;
+    bool m_encodeOnIntelIGpu;
+    bool m_enableServerUpscaler;
+    long long m_serverUpscalerMode;
+    long long m_serverUpscalerSharpness;
+    long long m_intelVaapiQueueDepth;
+    long long m_intelVaapiEncodeWaitMs;
+    bool m_intelVaapiFallbackNvenc;
+    long long m_intelVaapiCompressionLevel;
+    long long m_intelVaapiAsyncDepth;
+    bool m_intelVaapiLowPower;
+    bool m_intelVaapiDropStalePackets;
     int m_h264Profile;
     bool m_use10bitEncoder;
     double m_encodingGamma;
@@ -139,7 +150,14 @@ struct Settings {
     bool m_fillerData;
     unsigned int m_entropyCoding;
     bool m_forceSwEncoding;
+    bool m_swAllowFallback;
     unsigned int m_swThreadCount;
+    unsigned int m_nvencPipelineDelay;
+    unsigned int m_nvencSurfaces;
+    long long m_linuxGuardSleepMs;
+    long long m_linuxRetryIntervalMs;
+    long long m_nvencReconfigIntervalMs;
+    long long m_nvencReconfigMinChangePct;
 
     unsigned int m_nvencTuningPreset;
     unsigned int m_nvencMultiPass;
@@ -192,6 +210,16 @@ extern "C" const unsigned char* FFR_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int FFR_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* RGBTOYUV420_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int RGBTOYUV420_SHADER_COMP_SPV_LEN;
+extern "C" const unsigned char* COMPOSE_SHADER_COMP_SPV_PTR;
+extern "C" unsigned int COMPOSE_SHADER_COMP_SPV_LEN;
+extern "C" const unsigned char* NV12_READBACK_SHADER_COMP_SPV_PTR;
+extern "C" unsigned int NV12_READBACK_SHADER_COMP_SPV_LEN;
+extern "C" const unsigned char* FSR1_EASU_COMP_SPV_PTR;
+extern "C" unsigned int FSR1_EASU_COMP_SPV_LEN;
+extern "C" const unsigned char* FSR1_RCAS_WARP_COMP_SPV_PTR;
+extern "C" unsigned int FSR1_RCAS_WARP_COMP_SPV_LEN;
+extern "C" const unsigned char* CAS_SCALE_WARP_COMP_SPV_PTR;
+extern "C" unsigned int CAS_SCALE_WARP_COMP_SPV_LEN;
 
 extern "C" const char* g_sessionPath;
 extern "C" const char* g_driverRootDir;

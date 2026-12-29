@@ -28,9 +28,18 @@ fn get_filesystem_layout() -> afs::Layout {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn self_path_str() -> String {
+    std::env::current_exe()
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     use alvr_common::ALVR_VERSION;
     use alvr_common::info;
+    use alvr_common::warn;
     use alvr_filesystem as afs;
     use eframe::{
         NativeOptions,
@@ -42,6 +51,14 @@ fn main() {
 
     let (server_events_sender, server_events_receiver) = mpsc::channel();
     logging_backend::init_logging(server_events_sender.clone());
+
+    warn!(
+        "ALVR VIBE DASHBOARD STARTUP: version={} build_tag={} dashboard_exe={} driver_lib={}",
+        *ALVR_VERSION,
+        option_env!("ALVR_BUILD_TAG").unwrap_or("none"),
+        self_path_str(),
+        get_filesystem_layout().openvr_driver_lib().display()
+    );
 
     // Kill any other dashboard instance
     let self_path = std::env::current_exe().unwrap().canonicalize().unwrap();

@@ -14,10 +14,11 @@ use alvr_common::{
     glam::{UVec2, Vec2},
     parking_lot::RwLock,
 };
-use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
+use alvr_graphics::{GraphicsContext, PostProcessParams, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
-    ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
+    ClientEffectsConfig, ClientUpscalerMode, ClientsideFoveationConfig, ClientsideFoveationMode,
+    ClientsidePostProcessingConfig, ClientsidePostProcessingSharpeningMode, CodecType,
     MediacodecProperty, PassthroughMode, UpscalingConfig,
 };
 use alvr_system_info::Platform;
@@ -42,6 +43,7 @@ pub struct ParsedStreamConfig {
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
+    pub client_effects: Option<ClientEffectsConfig>,
     pub force_software_decoder: bool,
     pub max_buffering_frames: f32,
     pub buffering_history_weight: f32,
@@ -71,6 +73,7 @@ impl ParsedStreamConfig {
                 .as_option()
                 .cloned(),
             upscaling: config.settings.video.upscaling.as_option().cloned(),
+            client_effects: config.settings.video.client_effects.as_option().cloned(),
             force_software_decoder: config.settings.video.force_software_decoder,
             max_buffering_frames: config.settings.video.max_buffering_frames,
             buffering_history_weight: config.settings.video.buffering_history_weight,
@@ -104,6 +107,7 @@ impl StreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: ParsedStreamConfig,
+        native_view_resolution: UVec2,
     ) -> StreamContext {
         interaction_ctx
             .write()
@@ -146,10 +150,15 @@ impl StreamContext {
             None
         };
 
-        let target_view_resolution = alvr_graphics::compute_target_view_resolution(
-            config.view_resolution,
-            &config.upscaling,
-        );
+        let client_effects_enabled_at_start = config.client_effects.is_some();
+
+        let target_view_resolution = if client_effects_enabled_at_start {
+            // Native-sized swapchains whenever Client effects group is enabled at start,
+            // so switching inner upscaler mode LIVE never reallocates swapchains.
+            native_view_resolution
+        } else {
+            alvr_graphics::compute_target_view_resolution(config.view_resolution, &config.upscaling)
+        };
         let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr);
 
         let swapchains = [
@@ -195,7 +204,12 @@ impl StreamContext {
             // TODO: Find a driver heuristic for the limited range bug instead?
             core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr,
             config.encoding_gamma,
-            config.upscaling.clone(),
+            if client_effects_enabled_at_start {
+                // Handled per-frame via post params uniform (no compile-time override).
+                None
+            } else {
+                config.upscaling.clone()
+            },
         );
 
         {
@@ -334,6 +348,53 @@ impl StreamContext {
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
+        if let Some(client_effects) = config.client_effects_live() {
+            self.config.client_effects = client_effects;
+        }
+    }
+
+    fn current_post_params(&self) -> PostProcessParams {
+        let mut p = PostProcessParams::default();
+        if let Some(ce) = &self.config.client_effects {
+            p.upscaler_mode = match ce.upscaler {
+                ClientUpscalerMode::Off => 0,
+                ClientUpscalerMode::Sgsr => 1,
+                ClientUpscalerMode::Cas => 2,
+                ClientUpscalerMode::Fsr1 => 3,
+            };
+            p.upscaler_sharpness = match ce.upscaler {
+                ClientUpscalerMode::Sgsr => (ce.sharpness as f32) * 0.04,
+                ClientUpscalerMode::Cas => (ce.sharpness as f32) / 100.0,
+                ClientUpscalerMode::Fsr1 => ce.sharpness as f32,
+                ClientUpscalerMode::Off => 0.0,
+            };
+            // Post-decode multiplicative grain strength (0 = off; direct Shadertoy strength).
+            p.grain_amount = ce.film_grain as f32;
+            p.grain_animate = ce.film_grain_animate;
+            // Big dark-biased grain clumps: slider N -> bigStrength N * 0.015 (default 3 -> 0.045).
+            p.big_grain_size = ce.big_grain_size as f32;
+            p.big_grain_strength = (ce.big_grain_strength as f32) * 0.015;
+            p.big_grain_speed = ce.big_grain_speed as f32;
+        }
+
+        // On runtimes without Meta's XR_FB_composition_layer_settings (Pico, etc.), apply
+        // post-processing sharpening inside ALVR's own shader instead of layer flags.
+        if self
+            .xr_session
+            .instance()
+            .exts()
+            .fb_composition_layer_settings
+            .is_none()
+            && let Some(pp) = &self.config.clientside_post_processing
+        {
+            p.extra_sharpen = match pp.sharpening {
+                ClientsidePostProcessingSharpeningMode::Disabled => 0.0,
+                ClientsidePostProcessingSharpeningMode::Normal => 0.3,
+                ClientsidePostProcessingSharpeningMode::Quality => 0.5,
+            };
+        }
+
+        p
     }
 
     pub fn render(
@@ -430,6 +491,7 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
+        self.renderer.set_post_params(self.current_post_params());
         self.renderer.render(
             buffer_ptr,
             [

@@ -157,6 +157,132 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub rc_average_bitrate: i64,
     #[schema(flag = "steamvr-restart")]
     pub enable_weighted_prediction: bool,
+    #[schema(strings(
+        display_name = "Pipeline delay (frames)",
+        help = "[vibecoded] Number of extra NVENC frames to keep in flight. 0 is lowest latency. Env ALVR_NVENC_DELAY overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 4, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub pipeline_delay: u32,
+    #[schema(strings(
+        display_name = "Surfaces (concurrent frames)",
+        help = "[vibecoded] 0 = automatic (4). Each surface holds a full RGBA input frame in VRAM; setting 2 or 3 saves VRAM on 4 GB GPUs if NVENC stays stable. Env ALVR_NVENC_SURFACES overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 8, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub surfaces: u32,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct LinuxEncoderConfig {
+    #[schema(strings(
+        display_name = "Guard sleep (ms)",
+        help = "[vibecoded] Extra sleep before reading textures when writer fences are present. When fences are missing or timed out, at least 3 ms is used. Env ALVR_GUARD_SLEEP_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub guard_sleep_ms: u64,
+
+    #[schema(strings(
+        display_name = "Encoder retry interval (ms)",
+        help = "[vibecoded] Cooldown before retrying hardware encoder setup after an initialization or runtime failure. Env ALVR_ENCODER_RETRY_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub retry_interval_ms: u64,
+
+    #[schema(strings(
+        display_name = "Bitrate reconfigure interval (ms)",
+        help = "[vibecoded] [vibecoded] Minimum time between forwarding dynamic bitrate changes to NVENC. Limits NVENC rate-control resets. Env ALVR_NVENC_RECONFIG_INTERVAL_MS overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub bitrate_reconfig_interval_ms: u64,
+
+    #[schema(strings(
+        display_name = "Bitrate reconfigure min change (%)",
+        help = "[vibecoded] [vibecoded] Ignore dynamic bitrate changes smaller than this percentage of the last applied value. Env ALVR_NVENC_RECONFIG_MIN_PCT overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 50, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub bitrate_reconfig_min_change_pct: u32,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct IntelQuickSyncConfig {
+    #[schema(strings(
+        display_name = "Unencoded queue depth",
+        help = "[vibecoded] Maximum unencoded frames queued for Intel VAAPI before dropping the oldest queued input (never drops encoded P-frames). Env ALVR_INTEL_VAAPI_QUEUE overrides."
+    ))]
+    #[schema(gui(slider(min = 1, max = 4, step = 1)))]
+    pub queue_depth: u64,
+
+    #[schema(strings(
+        display_name = "Packet wait timeout (ms)",
+        help = "[vibecoded] How long to wait for the current frame's finished VAAPI packet (upload ~4ms + HW encode sync). ~12ms recommended with async_depth=1. Env ALVR_INTEL_VAAPI_WAIT_MS overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 20, step = 1)))]
+    pub encode_wait_ms: u64,
+
+    #[schema(strings(
+        display_name = "Fall back to NVENC on Intel failure",
+        help = "[vibecoded] If Intel Quick Sync fails to initialize (missing intel-media-driver, unsupported profile, etc.), automatically use NVENC instead. Env ALVR_INTEL_VAAPI_FALLBACK_NVENC=0|1 overrides."
+    ))]
+    pub fallback_to_nvenc: bool,
+
+    #[schema(strings(
+        display_name = "QSV compression level (speed)",
+        help = "[vibecoded] VAAPI compression_level on Intel iHD: 7 = fastest (lowest latency), 1 = higher quality (slower). Env ALVR_INTEL_VAAPI_COMPRESSION overrides."
+    ))]
+    #[schema(gui(slider(min = 0, max = 7, step = 1)))]
+    pub compression_level: u64,
+
+    #[schema(strings(
+        display_name = "QSV internal parallelism",
+        help = "[vibecoded] FFmpeg VAAPI async_depth (1-4): 1 = encode the exact frame pushed this tick (lowest latency). 2+ adds ~1 extra frame of pipeline latency per unit. Env ALVR_INTEL_VAAPI_ASYNC_DEPTH overrides."
+    ))]
+    #[schema(gui(slider(min = 1, max = 4, step = 1)))]
+    pub async_depth: u64,
+
+    #[schema(strings(
+        display_name = "QSV low-power entrypoint (EncSliceLP)",
+        help = "[vibecoded] Use Intel's fixed-function VDEnc low-power encode pipeline (much lower HW encode latency on Alder Lake). Automatically falls back to standard VME entrypoint if driver rejects it. Env ALVR_INTEL_VAAPI_LP_MODE=0|1 overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub low_power: bool,
+
+    #[schema(strings(
+        display_name = "Drop stale encoded packets on backlog",
+        help = "[vibecoded] Off (default = clean freeze/hold): never drop already-encoded P-frames from the output queue, so the headset holds the last good decoded frame cleanly instead of showing broken reference-chain frames until the next IDR. On: prioritize lowest packet age at risk of brief decode glitches. Env ALVR_INTEL_VAAPI_DROP_STALE_PACKETS=0|1 overrides."
+    ))]
+    pub drop_stale_packets: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(gui = "button_group")]
+pub enum ServerUpscalerMode {
+    #[schema(strings(display_name = "FSR 1 (EASU+RCAS)"))]
+    Fsr1 = 0,
+    #[schema(strings(
+        display_name = "CAS (single-pass, lighter)",
+        help = "AMD CAS scaling filter with warp in one Vulkan pass. Less GPU overhead and less FSR 'ringing' look; better for low input resolutions (e.g. 800p)."
+    ))]
+    Cas = 1,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ServerUpscalerConfig {
+    #[schema(strings(
+        display_name = "Upscaler algorithm",
+        help = "[vibecoded] FSR 1: 2-pass edge-adaptive upscale + RCAS. CAS: 1-pass AMD CAS adaptive scaling + warp (lower latency and GPU cost, softer/different look, tolerates large ratios like 800p well)."
+    ))]
+    pub mode: ServerUpscalerMode,
+
+    #[schema(strings(
+        display_name = "Upscaler sharpness",
+        help = "[vibecoded] FSR 1: RCAS sharpness (100 = maximum, 0 = softest, default 60). CAS: 0-100 maps directly to AMD CAS sharpness (0 = default low ringing, ~40-60 recommended for CAS)."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub sharpness: u64,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -203,6 +329,14 @@ pub struct SoftwareEncodingConfig {
     #[schema(strings(display_name = "Encoder thread count"))]
     #[schema(flag = "steamvr-restart")]
     pub thread_count: u32,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Allow software fallback on failure",
+        help = "[vibecoded] Linux only. Fall back to CPU x264 when the hardware encoder fails to initialize. Off by default: x264 can only encode H.264 and causes heavy CPU load, so NVENC failures are reported clearly and retried instead."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub allow_fallback: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -302,6 +436,22 @@ CABAC produces better compression but it's significantly slower and may lead to 
 
     #[schema(strings(display_name = "Software (CPU) encoding"))]
     pub software: SoftwareEncodingConfig,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        help = "[vibecoded] Added on vibe branch.",
+        display_name = "Linux encoder tuning"
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub linux: LinuxEncoderConfig,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        help = "[vibecoded] Added on vibe branch.",
+        display_name = "Intel Quick Sync (iGPU) encoder"
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub intel_qsv: IntelQuickSyncConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -663,6 +813,79 @@ pub struct ClientsidePostProcessingConfig {
     pub sharpening: ClientsidePostProcessingSharpeningMode,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[schema(gui = "button_group")]
+pub enum ClientUpscalerMode {
+    #[schema(strings(display_name = "Off"))]
+    Off = 0,
+    #[schema(strings(
+        display_name = "SGSR",
+        help = "Qualcomm SGSR-style luma directional upscaler (explicit texelFetch port, no textureGather swizzle bugs)"
+    ))]
+    Sgsr = 1,
+    #[schema(strings(
+        display_name = "AMD CAS",
+        help = "AMD CAS single-pass scaling filter (full RGB + sharpening in one pass, no intermediate image)"
+    ))]
+    Cas = 2,
+    #[schema(strings(
+        display_name = "FSR 1 (sharpest)",
+        help = "AMD FSR 1 EASU edge-adaptive full-RGB upscaler (12-tap directional Lanczos-like kernel). Strongest, most visible upscale improvement."
+    ))]
+    Fsr1 = 3,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ClientEffectsConfig {
+    #[schema(strings(
+        display_name = "Client upscaler",
+        help = "[vibecoded] Upscales decoded stream to native headset swapchain inside ALVR's own shader on the headset (no Meta extension needed). Pair with a LOWER Transcoding view resolution to cut PC encode load and bitrate!"
+    ))]
+    pub upscaler: ClientUpscalerMode,
+
+    #[schema(strings(
+        display_name = "Upscaler sharpness",
+        help = "[vibecoded] SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0. FSR 1: EASU kernel sharpness bias (50 = standard AMD EASU, higher = crisper edges)."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub sharpness: u64,
+
+    #[schema(strings(
+        display_name = "Film grain (post-decode, 0 = off)",
+        help = "[vibecoded] Multiplicative film grain applied on headset AFTER decode (zero stream bitrate cost). 0 = off, 50 = classic strength (±0.25 modulation, Shadertoy formula)."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub film_grain: u64,
+
+    #[schema(strings(
+        display_name = "Animate film grain",
+        help = "[vibecoded] Animate grain pattern and sin(time)+2.5 strength modulation. Off = static grain pattern."
+    ))]
+    pub film_grain_animate: bool,
+
+    #[schema(strings(
+        display_name = "Big dark-grain strength (mids/darks, 0 = off)",
+        help = "[vibecoded] Adds bigger dark-biased grain clumps for shadows and midtones. 0 = off; default 3 maps to bigStrength 0.045 (slider N maps to N * 0.015)."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 1)))]
+    pub big_grain_strength: u64,
+
+    #[schema(strings(
+        display_name = "Big grain clump size (px)",
+        help = "[vibecoded] Clump size in pixels (floor(fragCoord / size) quantization). Default 4 px (try 2-6)."
+    ))]
+    #[schema(gui(slider(min = 1, max = 12, step = 1)))]
+    pub big_grain_size: u64,
+
+    #[schema(strings(
+        display_name = "Big grain speed",
+        help = "[vibecoded] Time multiplier for big grain (default 1 = 1.0 as in snippet; 10 matches original fine grain speed)."
+    ))]
+    #[schema(gui(slider(min = 0, max = 50, step = 1)))]
+    pub big_grain_speed: u64,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct UpscalingConfig {
     #[schema(strings(
@@ -692,6 +915,21 @@ pub struct VideoConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub preferred_codec: CodecType,
+
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Encode on Intel iGPU (Quick Sync)",
+        help = "[vibecoded] Linux only. Render/compose on NVIDIA, convert to NV12 in RAM and encode on Intel Quick Sync (VAAPI) to free NVIDIA VRAM. H.264/HEVC only; falls back to NVENC automatically on failure (unless fallback disabled). Env ALVR_ENCODER_BACKEND=vaapi-intel|nvenc overrides."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub encode_on_igpu: bool,
+
+    #[schema(strings(
+        display_name = "Server-side FSR1 upscaling",
+        help = "[vibecoded] Linux (NVIDIA render GPU). Spatial FSR1 EASU+RCAS upscale from SteamVR/game render resolution to encode resolution inside ALVR's Vulkan pass. Lower Emulated headset view resolution (or SteamVR render res) below Transcoding view resolution to render fewer game pixels while encoding at full resolution. Env ALVR_SERVER_UPSCALER=fsr1|off and ALVR_UPSCALER_SHARPNESS=0..100 override."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub server_upscaling: Switch<ServerUpscalerConfig>,
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
@@ -763,13 +1001,20 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(
         display_name = "Client-side post-processing",
-        help = "Hardware optimized algorithms, available on Quest and Pico headsets"
+        help = "On Quest uses runtime composition layer settings (real-time). On Pico/other OpenXR runtimes without XR_FB_composition_layer_settings, ALVR's client shader applies sharpening directly (requires updated client build)."
     ))]
     #[schema(flag = "real-time")]
     pub clientside_post_processing: Switch<ClientsidePostProcessingConfig>,
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
+
+    #[schema(strings(
+        display_name = "Client effects (upscaler + film grain)",
+        help = "[vibecoded] LIVE (real-time) effects inside ALVR client shader (works on Pico). Toggle group or adjust any slider/mode and updates apply within ~0.25s without restarting stream. Native swapchains used when group is on at stream start. Pair with lower Transcoding view resolution to cut PC encode load. Film grain is post-decode (0 bitrate cost)."
+    ))]
+    #[schema(flag = "real-time")]
+    pub client_effects: Switch<ClientEffectsConfig>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1710,6 +1955,20 @@ pub fn session_settings_default() -> SettingsDefault {
                     upscale_factor: 1.5,
                 },
             },
+            client_effects: SwitchDefault {
+                enabled: false,
+                content: ClientEffectsConfigDefault {
+                    upscaler: ClientUpscalerModeDefault {
+                        variant: ClientUpscalerModeDefaultVariant::Fsr1,
+                    },
+                    sharpness: 50,
+                    film_grain: 0,
+                    film_grain_animate: true,
+                    big_grain_strength: 3,
+                    big_grain_size: 3,
+                    big_grain_speed: 1,
+                },
+            },
             adapter_index: 0,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
@@ -1765,6 +2024,16 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             preferred_codec: CodecTypeDefault {
                 variant: CodecTypeDefaultVariant::H264,
+            },
+            encode_on_igpu: false,
+            server_upscaling: SwitchDefault {
+                enabled: false,
+                content: ServerUpscalerConfigDefault {
+                    mode: ServerUpscalerModeDefault {
+                        variant: ServerUpscalerModeDefaultVariant::Fsr1,
+                    },
+                    sharpness: 60,
+                },
             },
             encoder_config: EncoderConfigDefault {
                 gui_collapsed: true,
@@ -1823,6 +2092,25 @@ pub fn session_settings_default() -> SettingsDefault {
                     rc_max_bitrate: -1,
                     rc_average_bitrate: -1,
                     enable_weighted_prediction: false,
+                    pipeline_delay: 0,
+                    surfaces: 0,
+                },
+                linux: LinuxEncoderConfigDefault {
+                    gui_collapsed: true,
+                    guard_sleep_ms: 0,
+                    retry_interval_ms: 1500,
+                    bitrate_reconfig_interval_ms: 2000,
+                    bitrate_reconfig_min_change_pct: 10,
+                },
+                intel_qsv: IntelQuickSyncConfigDefault {
+                    gui_collapsed: true,
+                    queue_depth: 1,
+                    encode_wait_ms: 12,
+                    fallback_to_nvenc: true,
+                    compression_level: 7,
+                    async_depth: 1,
+                    low_power: true,
+                    drop_stale_packets: false,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,
@@ -1840,6 +2128,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: true,
                     force_software_encoding: false,
                     thread_count: 0,
+                    allow_fallback: false,
                 },
             },
             mediacodec_extra_options: {

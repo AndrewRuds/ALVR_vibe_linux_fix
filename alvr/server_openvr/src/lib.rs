@@ -173,6 +173,26 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_gamma: gamma,
         m_sharpening: sharpening,
         m_codec: codec,
+        m_encodeOnIntelIGpu: video.encode_on_igpu,
+        m_enableServerUpscaler: match &video.server_upscaling {
+            Switch::Enabled(_) => true,
+            Switch::Disabled => false,
+        },
+        m_serverUpscalerMode: match &video.server_upscaling {
+            Switch::Enabled(cfg) => cfg.mode.clone() as i64,
+            Switch::Disabled => 0,
+        },
+        m_serverUpscalerSharpness: match &video.server_upscaling {
+            Switch::Enabled(cfg) => cfg.sharpness as i64,
+            Switch::Disabled => 60,
+        },
+        m_intelVaapiQueueDepth: video.encoder_config.intel_qsv.queue_depth as i64,
+        m_intelVaapiEncodeWaitMs: video.encoder_config.intel_qsv.encode_wait_ms as i64,
+        m_intelVaapiFallbackNvenc: video.encoder_config.intel_qsv.fallback_to_nvenc,
+        m_intelVaapiCompressionLevel: video.encoder_config.intel_qsv.compression_level as i64,
+        m_intelVaapiAsyncDepth: video.encoder_config.intel_qsv.async_depth as i64,
+        m_intelVaapiLowPower: video.encoder_config.intel_qsv.low_power,
+        m_intelVaapiDropStalePackets: video.encoder_config.intel_qsv.drop_stale_packets,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
         m_encodingGamma: encoding_gamma,
@@ -192,6 +212,14 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_fillerData: video.encoder_config.filler_data,
         m_entropyCoding: video.encoder_config.entropy_coding as u32,
         m_forceSwEncoding: video.encoder_config.software.force_software_encoding,
+        m_swAllowFallback: video.encoder_config.software.allow_fallback,
+        m_nvencPipelineDelay: video.encoder_config.nvenc.pipeline_delay,
+        m_nvencSurfaces: video.encoder_config.nvenc.surfaces,
+        m_linuxGuardSleepMs: video.encoder_config.linux.guard_sleep_ms as i64,
+        m_linuxRetryIntervalMs: video.encoder_config.linux.retry_interval_ms as i64,
+        m_nvencReconfigIntervalMs: video.encoder_config.linux.bitrate_reconfig_interval_ms as i64,
+        m_nvencReconfigMinChangePct: video.encoder_config.linux.bitrate_reconfig_min_change_pct
+            as i64,
         m_swThreadCount: video.encoder_config.software.thread_count,
         m_nvencTuningPreset: nvenc.tuning_preset as u32,
         m_nvencMultiPass: nvenc.multi_pass as u32,
@@ -484,7 +512,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 }
                 ServerCoreEvent::RequestIDR => unsafe { RequestIDR() },
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
-                    if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 0.25 {
+                    if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 5.0 {
                         let now = Instant::now();
                         if now.saturating_duration_since(last_resync).as_secs_f32() > 0.1 {
                             last_resync = now;
@@ -836,6 +864,25 @@ pub extern "C" fn initialize_runtime() {
             log_to_disk.then(|| filesystem_layout.session_log()),
             Some(filesystem_layout.crash_log()),
         );
+
+        warn!(
+            "ALVR TUNING RUST BUILD [initialize_runtime] {} driver_root={}",
+            env!("ALVR_SERVER_BUILD_STAMP"),
+            filesystem_layout.openvr_driver_root_dir.to_string_lossy()
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/alvr-tuning-build.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "=== ALVR TUNING RUST BUILD [initialize_runtime] {} driver_root={} ===",
+                env!("ALVR_SERVER_BUILD_STAMP"),
+                filesystem_layout.openvr_driver_root_dir.to_string_lossy()
+            );
+        }
 
         unsafe {
             g_sessionPath = CString::new(filesystem_layout.session().to_string_lossy().to_string())

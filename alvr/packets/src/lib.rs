@@ -6,8 +6,8 @@ use alvr_common::{
     semver::Version,
 };
 use alvr_session::{
-    ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
-    Settings,
+    ClientEffectsConfig, ClientsidePostProcessingConfig, CodecType, PassthroughMode,
+    PerformanceLevel, SessionConfig, Settings,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -416,8 +416,25 @@ impl RealTimeConfig {
                 .into_option(),
             cpu_performance_level: settings.headset.performance_level.clone().cpu.into_option(),
             gpu_performance_level: settings.headset.performance_level.clone().gpu.into_option(),
-            ext_str: String::new(), // No extensions for now
+            // JSON extension channel: keeps RealTimeConfig bincode layout unchanged while
+            // carrying live client_effects changes (Option<ClientEffectsConfig>, null = disabled).
+            ext_str: serde_json::json!({
+                "client_effects": settings.video.client_effects.as_option(),
+            })
+            .to_string(),
         }
+    }
+
+    /// Extracts live client_effects from ext_str if present: outer None = no key (ignore),
+    /// Some(inner) = key present (inner None = feature disabled live).
+    pub fn client_effects_live(&self) -> Option<Option<ClientEffectsConfig>> {
+        if self.ext_str.is_empty() {
+            return None;
+        }
+        let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.ext_str)
+            .ok()?;
+        let value = map.get("client_effects")?.clone();
+        serde_json::from_value::<Option<ClientEffectsConfig>>(value).ok()
     }
 }
 

@@ -1,0 +1,17 @@
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -3011,8 +3011,12 @@
+         }
+ 
+         if (reconfig_bitrate) {
+-            params.resetEncoder = 1;
+-            params.forceIDR = 1;
++            /* Dynamic bitrate updates must not flush the encoder or insert an
++             * IDR on every rate-control change; that causes periodic stream
++             * hitches. NVENC applies average/max/VBV changes live with
++             * resetEncoder = 0. */
++            params.resetEncoder = 0;
++            params.forceIDR = 0;
+ 
+             needs_encode_config = 1;
+             needs_reconfig = 1;

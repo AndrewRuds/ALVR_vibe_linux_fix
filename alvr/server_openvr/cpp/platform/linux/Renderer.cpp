@@ -1,5 +1,8 @@
 #include "Renderer.hpp"
 
+#include "alvr_server/bindings.h"
+
+#include <algorithm>
 #include <optional>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
@@ -250,7 +253,9 @@ Output createOutputImage(
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        // TransferSrc lets the software encoder copy it to host memory.
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled
+            | vk::ImageUsageFlagBits::eTransferSrc,
         .sharingMode = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
@@ -438,36 +443,21 @@ Output createOutputImage(
     return out;
 }
 
-namespace alvr::render {
-
-Renderer::Renderer(
-    VkContext const& vkCtx, RendererCreateInfo& createInfo, std::vector<PipelineCreateInfo> pipeCIs
-) {
-    eyeExtent = createInfo.inputEyeExtent;
-    outExtent = createInfo.outputExtent;
-
-    // The import must match how SteamVR created the image: its real format
-    // and MUTABLE_FORMAT (passed in CreateSwapTextureSet), and no format list
-    // since SteamVR's image has none. A list could let the driver choose a
-    // different memory layout (e.g. compression) than the exporter did.
-    // MUTABLE_FORMAT is what makes the UNORM view of an sRGB image legal.
-    vk::Format inputFormat = createInfo.format;
-    vk::Format unormFormat = createInfo.format;
-    if (inputFormat == vk::Format::eR8G8B8A8Srgb)
-        unormFormat = vk::Format::eR8G8B8A8Unorm;
-
-    if (inputFormat == vk::Format::eB8G8R8A8Srgb)
-        unormFormat = vk::Format::eB8G8R8A8Unorm;
-
+// The import must match how SteamVR created the image: its real format
+// and MUTABLE_FORMAT (passed in CreateSwapTextureSet), and no format list
+// since SteamVR's image has none. A list could let the driver choose a
+// different memory layout (e.g. compression) than the exporter did.
+// MUTABLE_FORMAT is what makes the UNORM view of an sRGB image legal.
+static vk::ImageCreateInfo makeImportImageCI(vk::Format format, vk::Extent2D extent) {
     // TODO: Only put the usage flags for the images that need to have them
-    vk::ImageCreateInfo inputImgCI {
+    return vk::ImageCreateInfo {
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
-        .format = inputFormat,
+        .format = format,
 
         .extent = {
-            .width = eyeExtent.width,
-            .height = eyeExtent.height,
+            .width = extent.width,
+            .height = extent.height,
             .depth = 1,
         },
 
@@ -479,32 +469,94 @@ Renderer::Renderer(
         .sharingMode = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
+}
 
-    for (int i = 0; i < ImageCount; ++i) {
-        inputImages[i] = createImage(vkCtx, inputImgCI, createInfo.inputImgFds[i], unormFormat);
+static vk::ImageCreateInfo makeInputImageCI(RendererCreateInfo const& createInfo) {
+    return makeImportImageCI(createInfo.format, createInfo.inputEyeExtent);
+}
+
+namespace alvr::render {
+
+bool canImportInputImages(VkContext const& ctx, RendererCreateInfo const& createInfo) {
+    vk::ImageCreateInfo imageCI = makeInputImageCI(createInfo);
+    vk::ExternalMemoryImageCreateInfo extMemImgCI {
+        .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd,
+    };
+    imageCI.pNext = &extMemImgCI;
+
+    vk::Image image;
+    try {
+        image = ctx.dev.createImage(imageCI);
+    } catch (std::exception const& e) {
+        Info("Texture import probe: cannot create image: %s\n", e.what());
+        return false;
     }
 
-    // Everything downstream is UNORM regardless of the input format: the
-    // copy moves raw bytes, the shaders imageStore through rgba8, and the
-    // encoder consumes raw bytes with no notion of sRGB.
-    auto stagingImgCI = inputImgCI;
-    stagingImgCI.flags = {};
-    stagingImgCI.format = unormFormat;
-    stagingImgCI.extent.width = eyeExtent.width * 2;
-    stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
-        | vk::ImageUsageFlagBits::eStorage;
+    bool ok = false;
+    // Probe with a dup so the caller's fd stays usable for the real import.
+    int fd = dup(createInfo.inputImgFds[0]);
+    if (fd >= 0) {
+        try {
+            vk::MemoryRequirements2 memReqs {};
+            vk::ImageMemoryRequirementsInfo2 memReqInfo { .image = image };
+            ctx.dev.getImageMemoryRequirements2(&memReqInfo, &memReqs);
 
-    for (auto& img : stagingImgs) {
-        img = createImage(vkCtx, stagingImgCI);
+            vk::ImportMemoryFdInfoKHR importMemInfo {
+                .handleType = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd,
+                .fd = fd,
+            };
+            vk::MemoryDedicatedAllocateInfo memDedicatedInfo {
+                .pNext = &importMemInfo,
+                .image = image,
+            };
+            vk::MemoryAllocateInfo memAllocInfo {
+                .pNext = &memDedicatedInfo,
+                .allocationSize = memReqs.memoryRequirements.size,
+                .memoryTypeIndex = memoryTypeIndex(
+                    ctx,
+                    vk::MemoryPropertyFlagBits::eDeviceLocal,
+                    memReqs.memoryRequirements.memoryTypeBits
+                ),
+            };
+            // On success Vulkan owns the fd and freeing the memory closes it.
+            auto memory = ctx.dev.allocateMemory(memAllocInfo);
+            ok = true;
+            ctx.dev.free(memory);
+        } catch (std::exception const& e) {
+            // A failed import leaves the fd with us.
+            close(fd);
+            Info("Texture import probe: import failed: %s\n", e.what());
+        }
     }
+
+    ctx.dev.destroy(image);
+    return ok;
+}
+
+Renderer::Renderer(
+    VkContext const& vkCtx, RendererCreateInfo& createInfo, std::vector<PipelineCreateInfo> pipeCIs
+) {
+    outExtent = createInfo.outputExtent;
+    m_stagingCount = static_cast<u32>(std::min<size_t>(pipeCIs.size(), StagingImgCount));
+    m_pipeFullOut.clear();
+    m_pipeDynamicDims.clear();
+    for (auto const& ci : pipeCIs) {
+        m_pipeFullOut.push_back(ci.fullOutIntermediate);
+        m_pipeDynamicDims.push_back(ci.usesDynamicDims);
+    }
+
+    createInputs(vkCtx, createInfo);
 
     // VAAPI imports through DRM-PRIME and wants a dma-buf; NvEnc imports
-    // through CUDA interop and wants an opaque fd.
+    // through CUDA interop and wants an opaque fd. The software encoder,
+    // used on other GPUs, only copies it to host memory and needs no export.
     output = createOutputImage(
         vkCtx,
         createInfo.outputExtent,
-        stagingImgCI.format,
-        vkCtx.meta.vendor == Vendor::Nvidia ? HandleType::OpaqueFd : HandleType::DmaBuf
+        unormFormatOf(createInfo.format),
+        vkCtx.meta.vendor == Vendor::Nvidia      ? HandleType::OpaqueFd
+            : vkCtx.meta.vendor == Vendor::Other ? HandleType::None
+                                                 : HandleType::DmaBuf
     );
 
     vk::QueryPoolCreateInfo poolCI {
@@ -534,8 +586,8 @@ Renderer::Renderer(
         .addressModeV = vk::SamplerAddressMode::eRepeat,
         .addressModeW = vk::SamplerAddressMode::eRepeat,
 
-        .anisotropyEnable = true,
-        .maxAnisotropy = 16.f,
+        .anisotropyEnable = vkCtx.meta.samplerAnisotropy,
+        .maxAnisotropy = std::min(16.f, vkCtx.meta.maxSamplerAnisotropy),
 
         .borderColor = vk::BorderColor::eFloatTransparentBlack,
     };
@@ -578,9 +630,127 @@ Renderer::Renderer(
     // renderFinishedSem = vkCtx.dev.createSemaphore(semCI);
 
     fence = vkCtx.dev.createFence({});
+
+    createComposePipeline(vkCtx);
 }
 
-void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2]) {
+void Renderer::createComposePipeline(VkContext const& vkCtx) {
+    // Clamp, not repeat: a layer sampled at its bounds' edge must not pick up
+    // the opposite edge of the texture.
+    composeSampler = vkCtx.dev.createSampler({
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .borderColor = vk::BorderColor::eFloatTransparentBlack,
+    });
+
+    vk::DescriptorSetLayoutBinding bindings[3] = {
+        {
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .pImmutableSamplers = &composeSampler,
+        },
+        {
+            .binding = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .pImmutableSamplers = &composeSampler,
+        },
+        {
+            .binding = 2,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+    };
+    composeDescLayout = vkCtx.dev.createDescriptorSetLayout({
+        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .bindingCount = 3,
+        .pBindings = bindings,
+    });
+
+    vk::PushConstantRange pushRange {
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = sizeof(ComposeParams),
+    };
+    composePipeLayout = vkCtx.dev.createPipelineLayout({
+        .setLayoutCount = 1,
+        .pSetLayouts = &composeDescLayout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushRange,
+    });
+
+    composeShader = vkCtx.dev.createShaderModule({
+        .codeSize = COMPOSE_SHADER_COMP_SPV_LEN,
+        .pCode = reinterpret_cast<u32 const*>(COMPOSE_SHADER_COMP_SPV_PTR),
+    });
+    vk::ComputePipelineCreateInfo pipeCI {
+        .stage = {
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = composeShader,
+            .pName = "main",
+        },
+        .layout = composePipeLayout,
+    };
+    auto [result, created] = vkCtx.dev.createComputePipelines({}, pipeCI);
+    if (result != vk::Result::eSuccess) {
+        throw std::runtime_error("failed to create the layer composition pipeline");
+    }
+    composePipe = created[0];
+}
+
+Image* Renderer::findLayerImage(u64 key) {
+    auto it = layerImages.find(key);
+    return it == layerImages.end() ? nullptr : &it->second;
+}
+
+Image* Renderer::importLayerImage(
+    VkContext const& ctx, u64 key, int fd, vk::Format format, vk::Extent2D extent
+) {
+    if (auto* existing = findLayerImage(key)) {
+        close(fd);
+        return existing;
+    }
+    try {
+        auto img = createImage(ctx, makeImportImageCI(format, extent), fd, unormFormatOf(format));
+        return &layerImages.emplace(key, img).first->second;
+    } catch (...) {
+        // createImage only hands the fd to Vulkan once the allocation succeeds.
+        close(fd);
+        throw;
+    }
+}
+
+void Renderer::evictLayerImages(VkContext const& ctx, std::vector<u64> const& keys) {
+    bool waited = false;
+    for (auto key : keys) {
+        auto it = layerImages.find(key);
+        if (it == layerImages.end()) {
+            continue;
+        }
+        if (!waited) {
+            ctx.dev.waitIdle();
+            waited = true;
+        }
+        it->second.destroy(ctx);
+        layerImages.erase(it);
+    }
+}
+
+void Renderer::render(
+    VkContext& vkCtx,
+    u32 leftIdx,
+    u32 rightIdx,
+    int const waitFds[2],
+    std::vector<ComposeLayer> const* layers
+) {
     // Import the input writers' sync files as temporary binary semaphores;
     // the submission below waits on them at the transfer stage, so the eye
     // copies start exactly when the writes complete.
@@ -611,8 +781,11 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     vk::CommandBufferBeginInfo beginInfo {};
     cmdBuf.begin(beginInfo);
 
-    cmdBuf.resetQueryPool(timestampPool, 0, 2);
-    cmdBuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, timestampPool, 0);
+    // Writing timestamps on a queue without timestamp support is invalid.
+    if (vkCtx.meta.timestamps) {
+        cmdBuf.resetQueryPool(timestampPool, 0, 2);
+        cmdBuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, timestampPool, 0);
+    }
 
     auto flushBarriers = [&](std::vector<vk::ImageMemoryBarrier>& barriers,
                              vk::PipelineStageFlags srcStage,
@@ -656,75 +829,182 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
 
     // Copy the left and right eye images into the first working image.
     Image* stageOut = pipes.empty() ? &output.image : &stagingImgs[0];
-    transitionImage(
-        inputImages[leftIdx],
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferRead,
-        barriers
-    );
-    transitionImage(
-        inputImages[rightIdx],
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferRead,
-        barriers
-    );
-    transitionImage(
-        *stageOut,
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferWrite,
-        barriers
-    );
+    bool const compose = layers != nullptr && !layers->empty();
+    if (compose) {
+        // Every layer's textures are read by the compose shader; the stereo
+        // image is written by it.
+        for (auto const& layer : *layers) {
+            Image* l = layer.left ? layer.left : &inputImages[leftIdx];
+            Image* r = layer.right ? layer.right : &inputImages[rightIdx];
+            transitionImage(
+                *l,
+                vk::ImageLayout::eGeneral,
+                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eShaderRead,
+                barriers
+            );
+            transitionImage(
+                *r,
+                vk::ImageLayout::eGeneral,
+                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eShaderRead,
+                barriers
+            );
+        }
+        transitionImage(
+            *stageOut,
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eShaderWrite,
+            barriers
+        );
+        flushBarriers(
+            barriers,
+            vk::PipelineStageFlagBits::eBottomOfPipe,
+            vk::PipelineStageFlagBits::eComputeShader
+        );
 
-    flushBarriers(
-        barriers, vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eTransfer
-    );
+        cmdBuf.bindPipeline(vk::PipelineBindPoint::eCompute, composePipe);
+        vk::Extent3D const target { eyeExtent.width * 2, eyeExtent.height, 1 };
+        for (usize i = 0; i < layers->size(); ++i) {
+            auto const& layer = (*layers)[i];
+            Image* l = layer.left ? layer.left : &inputImages[leftIdx];
+            Image* r = layer.right ? layer.right : &inputImages[rightIdx];
 
-    vk::ImageSubresourceLayers subresLayout {
-        .aspectMask = vk::ImageAspectFlagBits::eColor,
-        .mipLevel = 0,
-        .baseArrayLayer = 0,
-        .layerCount = 1,
-    };
+            vk::DescriptorImageInfo leftInfo {
+                .imageView = l->view,
+                .imageLayout = vk::ImageLayout::eGeneral,
+            };
+            vk::DescriptorImageInfo rightInfo {
+                .imageView = r->view,
+                .imageLayout = vk::ImageLayout::eGeneral,
+            };
+            vk::DescriptorImageInfo outInfo {
+                .imageView = stageOut->view,
+                .imageLayout = vk::ImageLayout::eGeneral,
+            };
+            vk::WriteDescriptorSet writes[3] = {
+                {
+                    .dstBinding = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &leftInfo,
+                },
+                {
+                    .dstBinding = 1,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &rightInfo,
+                },
+                {
+                    .dstBinding = 2,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageImage,
+                    .pImageInfo = &outInfo,
+                },
+            };
+            cmdBuf.pushDescriptorSetKHR(
+                vk::PipelineBindPoint::eCompute, composePipeLayout, 0, writes, vkCtx.dispatch
+            );
 
-    vk::ImageCopy2KHR leftCopy {
-        .srcSubresource = subresLayout,
-        .srcOffset = {},
-        .dstSubresource = subresLayout,
-        .dstOffset = {},
-        .extent = {
-            .width = eyeExtent.width,
-            .height = eyeExtent.height,
-            .depth = 1,
-        },
-    };
-    vk::CopyImageInfo2KHR leftCopyInfo {
-        .srcImage = inputImages[leftIdx].image,
-        .srcImageLayout = inputImages[leftIdx].layout,
-        .dstImage = stageOut->image,
-        .dstImageLayout = stageOut->layout,
-        .regionCount = 1,
-        .pRegions = &leftCopy,
-    };
-    cmdBuf.copyImage2KHR(leftCopyInfo, vkCtx.dispatch);
+            ComposeParams params = layer.params;
+            params.first = i == 0 ? 1 : 0;
+            params.targetW = target.width;
+            params.targetH = target.height;
+            cmdBuf.pushConstants(
+                composePipeLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params
+            );
+            cmdBuf.dispatch((target.width + 7) / 8, (target.height + 7) / 8, 1);
 
-    auto rightCopy = leftCopy;
-    rightCopy.dstOffset = vk::Offset3D {
-        .x = static_cast<int32_t>(eyeExtent.width),
-        .y = 0,
-        .z = 0,
-    };
-    vk::CopyImageInfo2KHR rightCopyInfo {
-        .srcImage = inputImages[rightIdx].image,
-        .srcImageLayout = inputImages[rightIdx].layout,
-        .dstImage = stageOut->image,
-        .dstImageLayout = stageOut->layout,
-        .regionCount = 1,
-        .pRegions = &rightCopy,
-    };
-    cmdBuf.copyImage2KHR(rightCopyInfo, vkCtx.dispatch);
+            // The next layer blends over what this one wrote.
+            vk::ImageMemoryBarrier blendBarrier {
+                .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = stageOut->image,
+                .subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 },
+            };
+            cmdBuf.pipelineBarrier(
+                vk::PipelineStageFlagBits::eComputeShader,
+                vk::PipelineStageFlagBits::eComputeShader,
+                {},
+                {},
+                {},
+                blendBarrier
+            );
+        }
+    } else {
+        transitionImage(
+            inputImages[leftIdx],
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        transitionImage(
+            inputImages[rightIdx],
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        transitionImage(
+            *stageOut,
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferWrite,
+            barriers
+        );
+
+        flushBarriers(
+            barriers, vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eTransfer
+        );
+
+        vk::ImageSubresourceLayers subresLayout {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+
+        // Core vkCmdCopyImage: the copy_commands2 entry point needs an extension
+        // some drivers do not list.
+        vk::ImageCopy leftCopy {
+            .srcSubresource = subresLayout,
+            .srcOffset = {},
+            .dstSubresource = subresLayout,
+            .dstOffset = {},
+            .extent = {
+                .width = eyeExtent.width,
+                .height = eyeExtent.height,
+                .depth = 1,
+            },
+        };
+        cmdBuf.copyImage(
+            inputImages[leftIdx].image,
+            inputImages[leftIdx].layout,
+            stageOut->image,
+            stageOut->layout,
+            leftCopy
+        );
+
+        auto rightCopy = leftCopy;
+        rightCopy.dstOffset = vk::Offset3D {
+            .x = static_cast<int32_t>(eyeExtent.width),
+            .y = 0,
+            .z = 0,
+        };
+        cmdBuf.copyImage(
+            inputImages[rightIdx].image,
+            inputImages[rightIdx].layout,
+            stageOut->image,
+            stageOut->layout,
+            rightCopy
+        );
+    }
 
     prev = stageOut;
 
@@ -734,14 +1014,14 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     };
 
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
-        Image* nextOut = pipeIdx + 1 == pipes.size()
-            ? &output.image
-            : &stagingImgs[(pipeIdx + 1) % StagingImgCount];
-        vk::Extent2D targetExtent = pipeIdx + 1 == pipes.size() ? outExtent
-                                                                : vk::Extent2D {
-                                                                      .width = eyeExtent.width * 2,
-                                                                      .height = eyeExtent.height,
-                                                                  };
+        u32 stagingIdx = m_stagingCount > 0 ? (pipeIdx + 1) % m_stagingCount : 0;
+        Image* nextOut = pipeIdx + 1 == pipes.size() ? &output.image : &stagingImgs[stagingIdx];
+        vk::Extent2D targetExtent = (pipeIdx + 1 == pipes.size() || m_pipeFullOut.at(pipeIdx))
+            ? outExtent
+            : vk::Extent2D {
+                .width = eyeExtent.width * 2,
+                .height = eyeExtent.height,
+            };
 
         transitionImage(
             *prev,
@@ -764,13 +1044,28 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             vk::PipelineStageFlagBits::eComputeShader
         );
 
+        // Fold the head-pose warp into the final pass only so chains with both
+        // colour correction and foveated encoding do not warp twice.
+        PushConstants passConstants = pushConstants;
+        if (pipeIdx + 1 != pipes.size()) {
+            passConstants.warp.enabled = 0;
+        }
+        if (m_pipeDynamicDims.at(pipeIdx)) {
+            // centerShifts sits at byte offset 112 of the push block.
+            passConstants.centerShifts.left[0] = float(eyeExtent.width * 2);
+            passConstants.centerShifts.left[1] = float(eyeExtent.height);
+            passConstants.centerShifts.right[0] = float(outExtent.width);
+            passConstants.centerShifts.right[1] = float(outExtent.height);
+        }
         pipes[pipeIdx].render(
-            vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, pushConstants
+            vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, passConstants
         );
         prev = nextOut;
     }
 
-    cmdBuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, timestampPool, 1);
+    if (vkCtx.meta.timestamps) {
+        cmdBuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, timestampPool, 1);
+    }
 
     cmdBuf.end();
 
@@ -778,9 +1073,11 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     //     .waitSemaphoreValueCount = 1,
     //     .pWaitSemaphoreValues = &waitValue,
     // };
+    // The first reads are the eye copies (transfer) or the compose pass
+    // (compute), depending on the path taken.
     vk::PipelineStageFlags waitStages[2] = {
-        vk::PipelineStageFlagBits::eTransfer,
-        vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
     };
     vk::SubmitInfo submitInfo {
         // .pNext = &timelineInfo,
@@ -793,16 +1090,84 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     // The fence wait below also orders the destruction of the temporary
     // imported semaphores: the queue waits on them until the submission
     // finishes, so destroying them earlier would be a use after free.
-    assert(vkCtx.dev.waitForFences(fence, true, UINT64_MAX) == vk::Result::eSuccess);
+    // Not inside assert(): with NDEBUG the wait itself would be compiled out
+    // and the encoder would read a frame the GPU has not finished.
+    auto waitResult = vkCtx.dev.waitForFences(fence, true, UINT64_MAX);
     vkCtx.dev.resetFences(fence);
 
     for (u32 i = 0; i < importedCount; ++i) {
         vkCtx.dev.destroy(importedSems[i]);
     }
+
+    if (waitResult != vk::Result::eSuccess) {
+        throw std::runtime_error("render fence wait failed: " + vk::to_string(waitResult));
+    }
+}
+
+void Renderer::createInputs(VkContext const& vkCtx, RendererCreateInfo& createInfo) {
+    eyeExtent = createInfo.inputEyeExtent;
+
+    vk::Format unormFormat = unormFormatOf(createInfo.format);
+    vk::ImageCreateInfo inputImgCI = makeInputImageCI(createInfo);
+
+    for (u32 i = 0; i < ImageCount; ++i) {
+        inputImages[i] = createImage(vkCtx, inputImgCI, createInfo.inputImgFds[i], unormFormat);
+    }
+
+    // Everything downstream is UNORM regardless of the input format: the
+    // copy moves raw bytes, the shaders imageStore through rgba8, and the
+    // encoder consumes raw bytes with no notion of sRGB.
+    // stagingImgs[0] is always stageOut (input eye copy / compose output), so it MUST
+    // be allocated at exact input stereo extent regardless of encode resolution.
+    // Index 1 holds EASU's intermediate at outExtent when a fullOut pipe exists.
+    bool const anyFullOut = std::any_of(
+        m_pipeFullOut.begin(), m_pipeFullOut.end(), [](bool b) { return b; }
+    );
+    for (u32 i = 0; i < StagingImgCount; ++i) {
+        auto stagingImgCI = inputImgCI;
+        stagingImgCI.flags = {};
+        stagingImgCI.format = unormFormat;
+        stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
+            | vk::ImageUsageFlagBits::eStorage;
+        stagingImgCI.extent.width = (i == 1 && anyFullOut)
+            ? createInfo.outputExtent.width
+            : eyeExtent.width * 2;
+        stagingImgCI.extent.height = (i == 1 && anyFullOut)
+            ? createInfo.outputExtent.height
+            : eyeExtent.height;
+        stagingImgs[i] = createImage(vkCtx, stagingImgCI);
+    }
+}
+
+void Renderer::replaceInputs(VkContext const& ctx, RendererCreateInfo& createInfo) {
+    // render() waits for its fence and the encoder copy is synchronous, but
+    // be certain nothing still reads the images being dropped.
+    ctx.dev.waitIdle();
+
+    for (auto& img : inputImages) {
+        img.destroy(ctx);
+        img = {};
+    }
+    for (auto& img : stagingImgs) {
+        img.destroy(ctx);
+        img = {};
+    }
+
+    createInputs(ctx, createInfo);
 }
 
 void Renderer::destroy(VkContext const& ctx) {
     // ctx.dev.destroy(renderFinishedSem);
+
+    for (auto& [key, img] : layerImages) {
+        img.destroy(ctx);
+    }
+    layerImages.clear();
+    ctx.dev.destroy(composePipe);
+    ctx.dev.destroy(composePipeLayout);
+    ctx.dev.destroy(composeDescLayout);
+    ctx.dev.destroy(composeShader);
+    ctx.dev.destroy(composeSampler);
 
     for (auto& pipe : pipes) {
         pipe.destroy(ctx);
