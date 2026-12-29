@@ -386,13 +386,29 @@ fn postFsr1(srcUVin: vec2f, sharpPct: f32) -> vec3f {
     return clamp(pix, vec3f(0.0), vec3f(1.0));
 }
 
-// Original mod-based filmNoise math (on already-positive x). Spatial base x0 never scales with time;
-// only a bounded phase offset changes per frame, so spatial frequencies are time-invariant and never
-// sweep across the headset pixel Nyquist grid (the source of the 5-10s moire resonance flashes).
-fn postFilmNoise(x: f32) -> f32 {
-    let m13 = x % 13.0;
-    let m123 = x % 123.0;
-    return ((m13 + 1.0) * (m123 + 1.0)) % 0.01 - 0.005;
+// Smooth 2D value noise on rotated integer lattices: organic film-like clumps with no
+// hyperbolic product lines, no %0.01 contour seams, and no periodic moire lattices.
+fn postHash2(ix: u32, iy: u32, seed: u32) -> f32 {
+    var h = (ix * 0x9e3779b9u) ^ (iy * 0x85ebca6bu) ^ (seed * 0xc2b2ae35u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return f32(h >> 8u) * (1.0 / 16777216.0); // 0..1
+}
+
+fn postValueNoise2(p: vec2f, seed: u32) -> f32 {
+    let ip = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f); // smooth Hermite interpolation (no blocky cells)
+    let x0 = u32(ip.x + 4096.0);
+    let y0 = u32(ip.y + 4096.0);
+    let a = postHash2(x0, y0, seed);
+    let b = postHash2(x0 + 1u, y0, seed);
+    let c = postHash2(x0, y0 + 1u, seed);
+    let d = postHash2(x0 + 1u, y0 + 1u, seed);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
 @fragment
@@ -497,32 +513,34 @@ fn fragment_main(@location(0) uv: vec2f, @builtin(position) frag_pos: vec4f) -> 
         alpha = mask;
     }
 
-    let dstSz = max(post.post1.zw, vec2f(1.0));
-    let seed = post.post2.y;
+    var grainSeed = 0u;
+    if post.post0.w > 0.5 {
+        grainSeed = u32(post.post2.y);
+    }
     if post.post0.z > 0.0 {
-        // Reverted to original mod-based multiplicative grain character (strength slider direct).
-        // Fixed spatial base frequency + bounded per-frame phase offset (golden-ratio step in [0,128)):
-        // full-frame-rate grain evolution, constant spatial frequencies -> no moire sweep.
-        var phase = 37.0;
-        if post.post0.w > 0.5 {
-            phase = fract(seed * 0.618034) * 128.0;
-        }
-        let guv = frag_pos.xy / dstSz;
-        let x = (guv.x + 4.0) * (guv.y + 4.0) * 10.0 + phase;
-        let g = postFilmNoise(x);
+        // Fine film grain: 2 rotated incommensurate value-noise octaves (~1.5 px and ~0.63 px granules),
+        // fixed spatial scale (never sweeps pixel Nyquist), smooth Hermite clumps -> zero stretch lines.
+        let px = frag_pos.xy;
+        let rot1 = vec2f(px.x * 0.764842 - px.y * 0.644218, px.x * 0.644218 + px.y * 0.764842) / 1.5;
+        let rot2 = vec2f(px.x * 0.453596 - px.y * 0.891207, px.x * 0.891207 + px.y * 0.453596) / 1.5;
+        let n1 = postValueNoise2(rot1, grainSeed);
+        let n2 = postValueNoise2(rot2 * 2.37 + vec2f(19.3, 7.7), grainSeed ^ 0x51ed270bu);
+        let n = n1 * 0.65 + n2 * 0.35; // 0..1
+        let g = (0.5 - n) * 0.01; // [-0.005, +0.005] -> same slider intensity scale as before
         let factor = 1.0 - g * post.post0.z;
         color = clamp(color * vec3f(factor), vec3f(0.0), vec3f(1.0));
     }
 
     if post.post3.y > 0.0 {
-        // Bigger dark-biased grain clumps for shadows and midtones (user's formula),
-        // also using constant spatial frequency + bounded phase offset.
+        // Bigger dark-biased grain clumps for shadows and midtones: smooth clump field of bigSize-px
+        // granules on a rotated lattice (no hard square grid or stretch lines), user's exact darkN/luma math.
         let bigSize = max(post.post3.x, 1.0);
         let bigStrength = post.post3.y;
-        let bigUV = (floor(frag_pos.xy / bigSize) * bigSize) / dstSz;
-        let bigPhase = select(7.1, fract(seed * 0.754878 + 0.31) * 32.0, post.post0.w > 0.5);
-        let raw = postFilmNoise((bigUV.x + 4.0) * (bigUV.y + 4.0) * max(post.post3.z, 0.25) + bigPhase);
-        let n = (raw + 0.005) * 100.0; // 0..1
+        let pb = frag_pos.xy / bigSize;
+        let rotB = vec2f(pb.x * 0.939373 - pb.y * 0.342898, pb.x * 0.342898 + pb.y * 0.939373);
+        let nb = 0.7 * postValueNoise2(rotB + vec2f(13.7, 41.3), grainSeed ^ 0xa3c59ac3u)
+            + 0.3 * postValueNoise2(rotB * 2.13 + vec2f(7.1, 3.3), grainSeed ^ 0x5bd1e995u);
+        let n = clamp(nb, 0.0, 1.0); // 0..1
         let darkN = (n - 0.38) * 1.8;
         let luma = dot(color, vec3f(0.299, 0.587, 0.114));
         let w = 1.0 - smoothstep(0.35, 0.85, luma);
