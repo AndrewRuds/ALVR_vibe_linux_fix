@@ -129,8 +129,6 @@ class Encoder {
     // quad.comp, color.comp and ffr.comp all carry the warp fold; Renderer
     // applies it on the final pass only.
     bool warpCapableChain = true;
-    bool m_dynamicInputSize = true;
-    vk::Extent2D m_inputEyeExtentCached { 0, 0 };
 
     // Format of the swap textures the renderer was built for.
     vk::Format inputFormat = vk::Format::eUndefined;
@@ -210,71 +208,84 @@ public:
         std::vector<render::PipelineCreateInfo> pipeCIs;
 
         bool serverUpscaler = settings->m_enableServerUpscaler;
+        int upscalerMode = int(settings->m_serverUpscalerMode); // 0 = FSR1, 1 = CAS
         if (const char* envUp = std::getenv("ALVR_SERVER_UPSCALER"); envUp != nullptr) {
             std::string s(envUp);
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            serverUpscaler = (s == "fsr1" || s == "1" || s == "on" || s == "true");
+            std::transform(
+                s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); }
+            );
+            if (s == "fsr1" || s == "1") {
+                serverUpscaler = true;
+                upscalerMode = 0;
+            } else if (s == "cas" || s == "cas_scale") {
+                serverUpscaler = true;
+                upscalerMode = 1;
+            } else {
+                serverUpscaler = false;
+            }
         }
         if (serverUpscaler && settings->m_enableFoveatedEncoding) {
-            Warn("Server FSR1 upscaler is disabled while foveated encoding (FFR) is enabled.\n");
+            Warn("Server spatial upscaler is disabled while foveated encoding (FFR) is enabled.\n");
             serverUpscaler = false;
         }
 
-        m_dynamicInputSize = true;
-        m_inputEyeExtentCached = rendererCI.inputEyeExtent;
-
         if (serverUpscaler) {
             vk::Extent2D const outSize = rendererCI.outputExtent;
-            // Pass 1 (EASU): spatial edge-adaptive upscale from input stereo to
-            // full encode resolution into an outExtent-sized intermediate image.
-            auto easu = makeSpecs(
-                (float)inExtent.width,
-                (float)inExtent.height,
-                (float)outSize.width,
-                (float)outSize.height
-            );
-            easu.shaderData = std::vector(
-                FSR1_EASU_COMP_SPV_PTR, FSR1_EASU_COMP_SPV_PTR + FSR1_EASU_COMP_SPV_LEN
-            );
-            easu.fullOutIntermediate = true;
-            pipeCIs.push_back(std::move(easu));
+            long long sharpPct = settings->m_serverUpscalerSharpness;
+            if (const char* envSh = std::getenv("ALVR_UPSCALER_SHARPNESS"); envSh != nullptr) {
+                sharpPct = std::clamp(atoll(envSh), 0LL, 100LL);
+            }
+            sharpPct = std::clamp(sharpPct, 0LL, 100LL);
 
-            if (settings->m_enableColorCorrection) {
-                // Color correction last (carries warp fold and its own sharpening).
-                pipeCIs.push_back(makeColorCorrection(*settings, outSize));
+            if (upscalerMode == 1) {
+                // Single-pass CAS scaling filter (+ optional color pass before it).
+                if (settings->m_enableColorCorrection)
+                    pipeCIs.push_back(makeColorCorrection(*settings, inExtent));
+
+                float casSharp = float(sharpPct) / 100.0f;
+                auto cas = makeSpecs(casSharp);
+                cas.shaderData = std::vector(
+                    CAS_SCALE_WARP_COMP_SPV_PTR, CAS_SCALE_WARP_COMP_SPV_PTR + CAS_SCALE_WARP_COMP_SPV_LEN
+                );
+                cas.usesDynamicDims = true;
+                pipeCIs.push_back(std::move(cas));
             } else {
-                // Pass 2 (RCAS + warp): contrast-adaptive sharpening + pose warp.
-                long long sharpPct = settings->m_serverUpscalerSharpness;
-                if (const char* envSh = std::getenv("ALVR_UPSCALER_SHARPNESS"); envSh != nullptr) {
-                    sharpPct = std::clamp(atoll(envSh), 0LL, 100LL);
+                // FSR 1: EASU into outExtent intermediate, then RCAS/color + warp.
+                render::PipelineCreateInfo easu {};
+                easu.shaderData = std::vector(
+                    FSR1_EASU_COMP_SPV_PTR, FSR1_EASU_COMP_SPV_PTR + FSR1_EASU_COMP_SPV_LEN
+                );
+                easu.fullOutIntermediate = true;
+                easu.usesDynamicDims = true;
+                pipeCIs.push_back(std::move(easu));
+
+                if (settings->m_enableColorCorrection) {
+                    pipeCIs.push_back(makeColorCorrection(*settings, outSize));
+                } else {
+                    float stops = 2.0f * float(100 - sharpPct) / 100.0f;
+                    float sharpLinear = std::exp2(-stops);
+                    auto rcas = makeSpecs(sharpLinear);
+                    rcas.shaderData = std::vector(
+                        FSR1_RCAS_WARP_COMP_SPV_PTR,
+                        FSR1_RCAS_WARP_COMP_SPV_PTR + FSR1_RCAS_WARP_COMP_SPV_LEN
+                    );
+                    rcas.usesDynamicDims = true;
+                    pipeCIs.push_back(std::move(rcas));
                 }
-                sharpPct = std::clamp(sharpPct, 0LL, 100LL);
-                float stops = 2.0f * float(100 - sharpPct) / 100.0f;
-                float sharpLinear = std::exp2(-stops);
-                auto rcas = makeSpecs(
-                    sharpLinear,
-                    (float)outSize.width,
-                    (float)outSize.height
-                );
-                rcas.shaderData = std::vector(
-                    FSR1_RCAS_WARP_COMP_SPV_PTR,
-                    FSR1_RCAS_WARP_COMP_SPV_PTR + FSR1_RCAS_WARP_COMP_SPV_LEN
-                );
-                pipeCIs.push_back(std::move(rcas));
             }
 
-            m_dynamicInputSize = false;
             char banner[256];
             std::snprintf(
                 banner,
                 sizeof(banner),
-                "=== SERVER FSR1 UPSCALER ACTIVE %ux%u -> %ux%u color=%d sharpness=%lld ===",
+                "=== SERVER UPSCALER ACTIVE algo=%s %ux%u -> %ux%u color=%d sharpness=%lld live_resize=1 ===",
+                upscalerMode == 1 ? "CAS" : "FSR1",
                 inExtent.width,
                 inExtent.height,
                 outSize.width,
                 outSize.height,
                 settings->m_enableColorCorrection ? 1 : 0,
-                (long long)settings->m_serverUpscalerSharpness
+                sharpPct
             );
             Warn("%s\n", banner);
             alvr::appendBuildStampFile(banner);
@@ -321,12 +332,7 @@ public:
         if (render::unormFormatOf(rendererCI.format) != render::unormFormatOf(inputFormat)) {
             return false;
         }
-        if (!m_dynamicInputSize
-            && (rendererCI.inputEyeExtent.width != m_inputEyeExtentCached.width
-                || rendererCI.inputEyeExtent.height != m_inputEyeExtentCached.height)) {
-            // FSR1 EASU spec constants bake input size; rebuild pass chain on resize.
-            return false;
-        }
+
         if (!render::canImportInputImages(ctx(), rendererCI)) {
             return false;
         }

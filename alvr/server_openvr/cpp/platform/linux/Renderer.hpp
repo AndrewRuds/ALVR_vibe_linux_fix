@@ -64,6 +64,10 @@ struct PipelineCreateInfo {
     // When true, this non-final pass renders at full outExtent into an
     // intermediate staging image (used by server upscalers like FSR1 EASU).
     bool fullOutIntermediate = false;
+    // When true, Renderer writes (inW, inH, outW, outH) into centerShifts
+    // (push constant byte offset 112) every frame so shaders can handle input
+    // resize without rebuilding pipelines/encoder.
+    bool usesDynamicDims = false;
 };
 
 struct RendererCreateInfo {
@@ -178,6 +182,7 @@ class Renderer {
     vk::Extent2D outExtent;
     vk::Extent2D m_stagingExtent { 0, 0 };
     std::vector<bool> m_pipeFullOut;
+    std::vector<bool> m_pipeDynamicDims;
 
     Image inputImages[ImageCount];
     Image stagingImgs[StagingImgCount];

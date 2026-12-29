@@ -122,6 +122,7 @@ struct Settings {
     int m_codec;
     bool m_encodeOnIntelIGpu;
     bool m_enableServerUpscaler;
+    long long m_serverUpscalerMode;
     long long m_serverUpscalerSharpness;
     long long m_intelVaapiQueueDepth;
     long long m_intelVaapiEncodeWaitMs;
@@ -129,6 +130,7 @@ struct Settings {
     long long m_intelVaapiCompressionLevel;
     long long m_intelVaapiAsyncDepth;
     bool m_intelVaapiLowPower;
+    bool m_intelVaapiDropStalePackets;
     int m_h264Profile;
     bool m_use10bitEncoder;
     double m_encodingGamma;
@@ -216,6 +218,8 @@ extern "C" const unsigned char* FSR1_EASU_COMP_SPV_PTR;
 extern "C" unsigned int FSR1_EASU_COMP_SPV_LEN;
 extern "C" const unsigned char* FSR1_RCAS_WARP_COMP_SPV_PTR;
 extern "C" unsigned int FSR1_RCAS_WARP_COMP_SPV_LEN;
+extern "C" const unsigned char* CAS_SCALE_WARP_COMP_SPV_PTR;
+extern "C" unsigned int CAS_SCALE_WARP_COMP_SPV_LEN;
 
 extern "C" const char* g_sessionPath;
 extern "C" const char* g_driverRootDir;

@@ -207,6 +207,8 @@ const unsigned char* FSR1_EASU_COMP_SPV_PTR;
 unsigned int FSR1_EASU_COMP_SPV_LEN;
 const unsigned char* FSR1_RCAS_WARP_COMP_SPV_PTR;
 unsigned int FSR1_RCAS_WARP_COMP_SPV_LEN;
+const unsigned char* CAS_SCALE_WARP_COMP_SPV_PTR;
+unsigned int CAS_SCALE_WARP_COMP_SPV_LEN;
 
 const char* g_sessionPath;
 const char* g_driverRootDir;

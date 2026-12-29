@@ -20,6 +20,8 @@ static FSR1_EASU_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/fsr1_easu.comp.spv");
 static FSR1_RCAS_WARP_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/fsr1_rcas_warp.comp.spv");
+static CAS_SCALE_WARP_COMP_SPV: &[u8] =
+    include_bytes!("../cpp/platform/linux/shader/cas_scale_warp.comp.spv");
 
 pub fn initialize_shaders() {
     unsafe {
@@ -51,5 +53,7 @@ pub fn initialize_shaders() {
         crate::FSR1_EASU_COMP_SPV_LEN = FSR1_EASU_COMP_SPV.len() as _;
         crate::FSR1_RCAS_WARP_COMP_SPV_PTR = FSR1_RCAS_WARP_COMP_SPV.as_ptr();
         crate::FSR1_RCAS_WARP_COMP_SPV_LEN = FSR1_RCAS_WARP_COMP_SPV.len() as _;
+        crate::CAS_SCALE_WARP_COMP_SPV_PTR = CAS_SCALE_WARP_COMP_SPV.as_ptr();
+        crate::CAS_SCALE_WARP_COMP_SPV_LEN = CAS_SCALE_WARP_COMP_SPV.len() as _;
     }
 }

@@ -178,6 +178,10 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             Switch::Enabled(_) => true,
             Switch::Disabled => false,
         },
+        m_serverUpscalerMode: match &video.server_upscaling {
+            Switch::Enabled(cfg) => cfg.mode.clone() as i64,
+            Switch::Disabled => 0,
+        },
         m_serverUpscalerSharpness: match &video.server_upscaling {
             Switch::Enabled(cfg) => cfg.sharpness as i64,
             Switch::Disabled => 60,
@@ -188,6 +192,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_intelVaapiCompressionLevel: video.encoder_config.intel_qsv.compression_level as i64,
         m_intelVaapiAsyncDepth: video.encoder_config.intel_qsv.async_depth as i64,
         m_intelVaapiLowPower: video.encoder_config.intel_qsv.low_power,
+        m_intelVaapiDropStalePackets: video.encoder_config.intel_qsv.drop_stale_packets,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
         m_encodingGamma: encoding_gamma,

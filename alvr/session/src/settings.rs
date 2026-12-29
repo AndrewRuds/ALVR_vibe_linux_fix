@@ -249,13 +249,37 @@ pub struct IntelQuickSyncConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub low_power: bool,
+
+    #[schema(strings(
+        display_name = "Drop stale encoded packets on backlog",
+        help = "Off (default = clean freeze/hold): never drop already-encoded P-frames from the output queue, so the headset holds the last good decoded frame cleanly instead of showing broken reference-chain frames until the next IDR. On: prioritize lowest packet age at risk of brief decode glitches. Env ALVR_INTEL_VAAPI_DROP_STALE_PACKETS=0|1 overrides."
+    ))]
+    pub drop_stale_packets: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(gui = "button_group")]
+pub enum ServerUpscalerMode {
+    #[schema(strings(display_name = "FSR 1 (EASU+RCAS)"))]
+    Fsr1 = 0,
+    #[schema(strings(
+        display_name = "CAS (single-pass, lighter)",
+        help = "AMD CAS scaling filter with warp in one Vulkan pass. Less GPU overhead and less FSR 'ringing' look; better for low input resolutions (e.g. 800p)."
+    ))]
+    Cas = 1,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ServerUpscalerConfig {
     #[schema(strings(
-        display_name = "FSR1 RCAS sharpness",
-        help = "RCAS sharpening strength: 100 = maximum sharpness, 0 = softest. Default 60 (sharpnessLinear = exp2(-2*(100-pct)/100))."
+        display_name = "Upscaler algorithm",
+        help = "FSR 1: 2-pass edge-adaptive upscale + RCAS. CAS: 1-pass AMD CAS adaptive scaling + warp (lower latency and GPU cost, softer/different look, tolerates large ratios like 800p well)."
+    ))]
+    pub mode: ServerUpscalerMode,
+
+    #[schema(strings(
+        display_name = "Upscaler sharpness",
+        help = "FSR 1: RCAS sharpness (100 = maximum, 0 = softest, default 60). CAS: 0-100 maps directly to AMD CAS sharpness (0 = default low ringing, ~40-60 recommended for CAS)."
     ))]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
     pub sharpness: u64,
@@ -1904,7 +1928,12 @@ pub fn session_settings_default() -> SettingsDefault {
             encode_on_igpu: false,
             server_upscaling: SwitchDefault {
                 enabled: false,
-                content: ServerUpscalerConfigDefault { sharpness: 60 },
+                content: ServerUpscalerConfigDefault {
+                    mode: ServerUpscalerModeDefault {
+                        variant: ServerUpscalerModeDefaultVariant::Fsr1,
+                    },
+                    sharpness: 60,
+                },
             },
             encoder_config: EncoderConfigDefault {
                 gui_collapsed: true,
@@ -1981,6 +2010,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     compression_level: 7,
                     async_depth: 1,
                     low_power: true,
+                    drop_stale_packets: false,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

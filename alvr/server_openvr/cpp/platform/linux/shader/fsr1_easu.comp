@@ -1,8 +1,7 @@
 // AMD FidelityFX Super Resolution 1 (FSR1) EASU spatial upscaler pass.
 // EASU math ported from GPUOpen FidelityFX-FSR ffx_fsr1.h (MIT License, Copyright AMD).
-//
-// Samples per-eye (stereo left/right halves never bleed into each other) and
-// uses specialization constants so Renderer can rebuild it only on size change.
+// Dimensions come from push constants (offset 112) so SteamVR resolution changes
+// do NOT require rebuilding the encoder or pipelines.
 
 #version 450
 
@@ -10,17 +9,27 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout (binding = 0) uniform sampler2D in_img;
 layout (binding = 1, rgba8) uniform writeonly image2D out_img;
 
-layout (constant_id = 0) const float inStereoW = 1.0;
-layout (constant_id = 1) const float inStereoH = 1.0;
-layout (constant_id = 2) const float outStereoW = 1.0;
-layout (constant_id = 3) const float outStereoH = 1.0;
+// Matches C++ Renderer's PushConstants { WarpParams warp (112B); FoveationCenterShifts centerShifts (16B); }
+// For passes flagged usesDynamicDims, Renderer stores (inW, inH, outW, outH) into centerShifts.
+layout (push_constant) uniform EasuDims {
+    mat4 unusedRotation;
+    vec4 unusedLeftTans;
+    vec4 unusedRightTans;
+    uint unusedEnabled;
+    uint unusedPad0;
+    uint unusedPad1;
+    uint unusedPad2;
+    vec4 dims; // byte offset 112: x=inW, y=inH, z=outW, w=outH
+} pc;
 
 vec3 easuTapColor(ivec2 p, bool rightEye) {
-    int halfW = int(inStereoW * 0.5);
-    int xMin = rightEye ? halfW : 0;
-    int xMax = rightEye ? (int(inStereoW) - 1) : (halfW - 1);
+    float inW = pc.dims.x;
+    float inH = pc.dims.y;
+    float halfW = inW * 0.5;
+    int xMin = rightEye ? int(halfW) : 0;
+    int xMax = rightEye ? (int(inW) - 1) : (int(halfW) - 1);
     p.x = clamp(p.x, xMin, max(xMin, xMax));
-    p.y = clamp(p.y, 0, max(0, int(inStereoH) - 1));
+    p.y = clamp(p.y, 0, max(0, int(inH) - 1));
     return texelFetch(in_img, p, 0).rgb;
 }
 
@@ -72,24 +81,22 @@ void FsrEasuSetF(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, b
 
 void main() {
     ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 outSize = imageSize(out_img);
-    if (ip.x >= outSize.x || ip.y >= outSize.y) {
+    vec2 outSz = pc.dims.zw;
+    ivec2 outDim = imageSize(out_img);
+    if (ip.x >= outDim.x || ip.y >= outDim.y || ip.x >= int(outSz.x) || ip.y >= int(outSz.y)) {
         return;
     }
 
-    bool rightEye = float(ip.x) >= (outStereoW * 0.5);
+    float inW = pc.dims.x;
+    float inH = pc.dims.y;
+    bool rightEye = float(ip.x) >= (outSz.x * 0.5);
 
-    vec2 scale = vec2(inStereoW, inStereoH) / vec2(outStereoW, outStereoH);
+    vec2 scale = vec2(inW, inH) / outSz;
     vec2 ppFull = vec2(ip) * scale + (0.5 * scale - 0.5);
     vec2 fp = floor(ppFull);
     vec2 pp = ppFull - fp;
     ivec2 base = ivec2(fp);
 
-    // 12 taps relative to f=(0,0) of the 4x4 kernel:
-    //   b=(0,-1) c=(1,-1)
-    // e=(-1,0) f=(0,0) g=(1,0) h=(2,0)
-    // i=(-1,1) j=(0,1) k=(1,1) l=(2,1)
-    //   n=(0,2) o=(1,2)
     vec3 bC = easuTapColor(base + ivec2(0, -1), rightEye);
     vec3 cC = easuTapColor(base + ivec2(1, -1), rightEye);
     vec3 eC = easuTapColor(base + ivec2(-1, 0), rightEye);

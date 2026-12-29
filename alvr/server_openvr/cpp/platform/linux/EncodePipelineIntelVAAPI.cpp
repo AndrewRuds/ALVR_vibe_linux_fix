@@ -176,6 +176,11 @@ alvr::EncodePipelineIntelVAAPI::EncodePipelineIntelVAAPI(
     ));
     m_lowPower
         = envInt("ALVR_INTEL_VAAPI_LP_MODE", settings->m_intelVaapiLowPower ? 1LL : 0LL) != 0;
+    m_dropStalePackets = envInt(
+                             "ALVR_INTEL_VAAPI_DROP_STALE_PACKETS",
+                             settings->m_intelVaapiDropStalePackets ? 1LL : 0LL
+                         )
+        != 0;
 
     auto params = GetDynamicEncoderParams();
     int64_t initialBitrate = (params.updated && params.bitrate_bps > 0)
@@ -623,10 +628,11 @@ bool alvr::EncodePipelineIntelVAAPI::GetEncoded(FramePacket& packet) {
         return false;
     }
 
-    if (m_outPackets.size() > 1) {
-        // Latency ratchet guard: if packets ever backed up, send the freshest one
-        // instead of staying permanently behind, and schedule an IDR so any skipped
-        // P-frames don't break the client's reference chain.
+    if (m_dropStalePackets && m_outPackets.size() > 1) {
+        // Opt-in lowest-age mode: drop backed-up encoded packets to catch up,
+        // at the cost of skipping P-frames (requires next IDR to clean up decode).
+        // Default off (clean freeze): keep P-frame chain intact so the headset
+        // holds its last good frame instead of rendering broken P-frames.
         uint64_t const skipped = m_outPackets.size() - 1;
         while (m_outPackets.size() > 1) {
             m_outPackets.pop_front();

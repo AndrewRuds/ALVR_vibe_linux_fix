@@ -85,6 +85,7 @@ private:
     int m_asyncDepth = 1;
     bool m_lowPower = true;
     bool m_lowPowerActive = false;
+    bool m_dropStalePackets = false;
     std::atomic<bool> m_idrPending { false };
     std::atomic<uint64_t> m_staleOutDrops { 0 };
 

@@ -543,8 +543,10 @@ Renderer::Renderer(
         .height = createInfo.inputEyeExtent.height,
     };
     m_pipeFullOut.clear();
+    m_pipeDynamicDims.clear();
     for (auto const& ci : pipeCIs) {
         m_pipeFullOut.push_back(ci.fullOutIntermediate);
+        m_pipeDynamicDims.push_back(ci.usesDynamicDims);
         if (ci.fullOutIntermediate) {
             m_stagingExtent = createInfo.outputExtent;
         }
@@ -1049,6 +1051,13 @@ void Renderer::render(
         PushConstants passConstants = pushConstants;
         if (pipeIdx + 1 != pipes.size()) {
             passConstants.warp.enabled = 0;
+        }
+        if (m_pipeDynamicDims.at(pipeIdx)) {
+            // centerShifts sits at byte offset 112 of the 128-byte push block.
+            passConstants.centerShifts.left[0] = float(eyeExtent.width * 2);
+            passConstants.centerShifts.left[1] = float(eyeExtent.height);
+            passConstants.centerShifts.right[0] = float(outExtent.width);
+            passConstants.centerShifts.right[1] = float(outExtent.height);
         }
         pipes[pipeIdx].render(
             vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, passConstants

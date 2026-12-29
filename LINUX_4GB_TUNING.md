@@ -11,15 +11,21 @@ Notes and env knobs for common hybrid-laptop failures:
 - If host `vainfo` works **but** `vrserver` fails inside Steam's runtime (libva inside Steam runtime looks in its bundled driver dir), try adding to SteamVR launch options:
   `LIBVA_DRIVERS_PATH=/usr/lib/dri` (or `/usr/lib/x86_64-linux-gnu/dri` if that's where `iHD_drv_video.so` is — on Arch it is `/usr/lib/dri`).
 
-## Server-side FSR1 upscaler (no client rebuild, works with NVENC and QSV)
+## Server-side spatial upscalers: FSR1 or CAS (no client rebuild, works with NVENC and QSV)
 
-FSR1 is a **spatial-only** upscaler (EASU + RCAS) — unlike XeSS or FSR2/3 it needs **no motion vectors, depth or jitter history**, so it can run cleanly on ALVR's final stereo frame right before encoding. ALVR runs the two Vulkan compute passes (`fsr1_easu.comp` → `fsr1_rcas_warp.comp`) **on the NVIDIA GPU where ALVR already renders**, before NV12 conversion / NVENC. Putting an upscaler on Intel after the NV12 bridge would only add another PCIe round-trip and Vulkan device sync (~5–10 ms extra latency).
+Unlike XeSS or FSR2/3 (temporal upscalers needing motion vectors, depth and jitter — unavailable in ALVR's post-compositor image), **spatial-only** upscalers run cleanly on ALVR's final stereo frame on the **NVIDIA GPU where ALVR already renders**, before encoding. Running them on Intel after the NV12 bridge would add another PCIe round-trip and Vulkan device sync.
 
-- **Enable in dashboard:** Video → **Server-side FSR1 upscaling** (off by default; restart SteamVR after toggling), with **FSR1 RCAS sharpness** slider (default 60).
-- **How to get quality + framerate together:** keep **Transcoding view resolution** (encode resolution) at your target (e.g. ~1300–1500 px per eye), and lower **Emulated headset view resolution** (SteamVR game render resolution) or SteamVR per-app render scale down to ~1100 px per eye (and disable MSAA in VRChat). The game renders fewer pixels on the 4 GB RTX 3050 Ti (less VRAM pressure and smaller render-time spikes), and ALVR upscales with FSR1 before the stream.
-- **Env overrides:** `ALVR_SERVER_UPSCALER=fsr1|off` and `ALVR_UPSCALER_SHARPNESS=0..100` in SteamVR launch options.
-- **Verify:** look for `=== SERVER FSR1 UPSCALER ACTIVE <inW>x<inH> -> <outW>x<outH> ... ===` in dashboard Log and `/tmp/alvr-tuning-build.log`.
-- **Limits:** cannot be combined with foveated encoding (FFR) (automatically disabled with a warning if FFR is on). Per-eye clamping prevents left/right stereo seam bleed.
+Two algorithms selectable in **Video → Server-side FSR1 upscaling** → **Upscaler algorithm**:
+- **FSR 1 (EASU+RCAS):** 2 passes (`fsr1_easu` → `fsr1_rcas_warp`). Sharpest edge reconstruction, needs a full-resolution intermediate staging image. Best at moderate upscale ratios (roughly 1.3x–2x linear). At very low input resolutions (like 800p to a much larger encode size) EASU's strong directional filtering can look blocky or ringy.
+- **CAS (single-pass, lighter):** 1 pass (`cas_scale_warp`) — AMD's official CAS scaling filter with ALVR warp folded in. **No intermediate RGBA image, lower GPU cost and latency**, and AMD CAS handles large ratios smoothly up to **4x area** (e.g. 800p → 1100p/1440p) without FSR1's directional edge-clumping look. Slightly softer/finer grain than FSR1.
+
+**Live resolution switching:** dimensions come from push constants each frame (`usesDynamicDims`), not resolution-baked constants. Switching SteamVR resolution (800p ↔ 1100p ↔ custom) uses ALVR's **live texture swap** (`Swapped in new WxH textures, encoder kept`) instead of tearing down and rebuilding the QSV encoder session — no black-screen pause from encoder rebuilds.
+
+Other details:
+- **Sharpness slider:** FSR1 maps 0–100 to RCAS stops (`exp2`); CAS maps 0–100 directly to CAS's `sharpness` parameter (for CAS, `40–60` is a good range; CAS sharpness `0` = AMD's default low-ringing level, `100` = max).
+- **Env overrides:** `ALVR_SERVER_UPSCALER=fsr1|cas|off` and `ALVR_UPSCALER_SHARPNESS=0..100`.
+- **Verify:** look for `=== SERVER UPSCALER ACTIVE algo=FSR1|CAS <inW>x<inH> -> <outW>x<outH> ... live_resize=1 ===` in dashboard Log and `/tmp/alvr-tuning-build.log`.
+- **Limits:** disabled automatically (with a warning) if foveated encoding (FFR) is on. Per-eye clamping prevents stereo seam bleed. CAS/FSR1 area limit: keep upscale ≤ 4x area (≤ 2x linear).
 
 ## Intel Quick Sync (Alder Lake iGPU) encoder backend
 
@@ -59,6 +65,7 @@ Prerequisites on the RTX host: `sudo pacman -S --needed intel-media-driver libva
 | `ALVR_INTEL_VAAPI_RC_MODE` | `CBR` (default), `CQP`, `VBR` | Rate control mode override |
 | `ALVR_INTEL_VAAPI_QP` | `1`–`51` (default `24`) | QP when `ALVR_INTEL_VAAPI_RC_MODE=CQP` |
 | `ALVR_INTEL_VAAPI_LP_MODE` | `1`/`0` (default setting `1`) | Intel `EncSliceLP` low-power VDEnc entrypoint; automatically retries standard VME entrypoint if `avcodec_open2` rejects `low_power=1` |
+| `ALVR_INTEL_VAAPI_DROP_STALE_PACKETS` | `0`/`1` (default setting `0`) | `0` = never drop already-encoded P-packets from output queue: on overload the headset cleanly holds its last good decoded frame ("freeze") rather than showing broken P-frame reference-chain frames until next IDR. `1` = always chase newest packet age (opt-in low-age / glitch-prone) |
 
 If CBR rate control still stalls, test CQP (no rate-control VBV buffering at all, ~constant latency, stream bitrate floats with scene complexity) via SteamVR launch options:
 `ALVR_INTEL_VAAPI_RC_MODE=CQP ALVR_INTEL_VAAPI_QP=24 %command%`
