@@ -842,14 +842,12 @@ pub struct ClientEffectsConfig {
         display_name = "Client upscaler",
         help = "[vibecoded] Upscales decoded stream to native headset swapchain inside ALVR's own shader on the headset (no Meta extension needed). Pair with a LOWER Transcoding view resolution to cut PC encode load and bitrate!"
     ))]
-    #[schema(flag = "steamvr-restart")]
     pub upscaler: ClientUpscalerMode,
 
     #[schema(strings(
         display_name = "Upscaler sharpness",
         help = "[vibecoded] SGSR: edge sharpness 0-100 mapped to 0.0-4.0 (50 = official 2.0). AMD CAS: 0-100 mapped to 0.0-1.0. FSR 1: EASU kernel sharpness bias (50 = standard AMD EASU, higher = crisper edges)."
     ))]
-    #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
     pub sharpness: u64,
 
@@ -857,7 +855,6 @@ pub struct ClientEffectsConfig {
         display_name = "Film grain (post-decode, 0 = off)",
         help = "[vibecoded] Multiplicative film grain applied on headset AFTER decode (zero stream bitrate cost). 0 = off, 50 = classic strength (±0.25 modulation, Shadertoy formula)."
     ))]
-    #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
     pub film_grain: u64,
 
@@ -865,14 +862,12 @@ pub struct ClientEffectsConfig {
         display_name = "Animate film grain",
         help = "[vibecoded] Animate grain pattern and sin(time)+2.5 strength modulation. Off = static grain pattern."
     ))]
-    #[schema(flag = "steamvr-restart")]
     pub film_grain_animate: bool,
 
     #[schema(strings(
         display_name = "Big dark-grain strength (mids/darks, 0 = off)",
         help = "[vibecoded] Adds bigger dark-biased grain clumps for shadows and midtones. 0 = off; default 3 maps to bigStrength 0.045 (slider N maps to N * 0.015)."
     ))]
-    #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 100, step = 1)))]
     pub big_grain_strength: u64,
 
@@ -880,7 +875,6 @@ pub struct ClientEffectsConfig {
         display_name = "Big grain clump size (px)",
         help = "[vibecoded] Clump size in pixels (floor(fragCoord / size) quantization). Default 4 px (try 2-6)."
     ))]
-    #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 1, max = 12, step = 1)))]
     pub big_grain_size: u64,
 
@@ -888,7 +882,6 @@ pub struct ClientEffectsConfig {
         display_name = "Big grain speed",
         help = "[vibecoded] Time multiplier for big grain (default 1 = 1.0 as in snippet; 10 matches original fine grain speed)."
     ))]
-    #[schema(flag = "steamvr-restart")]
     #[schema(gui(slider(min = 0, max = 50, step = 1)))]
     pub big_grain_speed: u64,
 }
@@ -1018,9 +1011,9 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(
         display_name = "Client effects (upscaler + film grain)",
-        help = "[vibecoded] Renders inside ALVR's own client StreamRenderer shader (works on Pico). Enable upscaler and optionally lower Video -> Transcoding view resolution so PC encodes fewer pixels while client upscales to native display resolution. Film grain runs after decode (0 bitrate cost). Restart stream/SteamVR after changing."
+        help = "[vibecoded] LIVE (real-time) effects inside ALVR client shader (works on Pico). Toggle group or adjust any slider/mode and updates apply within ~0.25s without restarting stream. Native swapchains used when group is on at stream start. Pair with lower Transcoding view resolution to cut PC encode load. Film grain is post-decode (0 bitrate cost)."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
     pub client_effects: Switch<ClientEffectsConfig>,
 }
 

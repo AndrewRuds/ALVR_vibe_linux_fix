@@ -46,7 +46,7 @@ use std::{
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
-const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 

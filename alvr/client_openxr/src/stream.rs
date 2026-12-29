@@ -150,13 +150,11 @@ impl StreamContext {
             None
         };
 
-        let client_upscaler_enabled = config
-            .client_effects
-            .as_ref()
-            .is_some_and(|ce| ce.upscaler != ClientUpscalerMode::Off);
+        let client_effects_enabled_at_start = config.client_effects.is_some();
 
-        let target_view_resolution = if client_upscaler_enabled {
-            // Render upscaled output directly into native headset-sized swapchains.
+        let target_view_resolution = if client_effects_enabled_at_start {
+            // Native-sized swapchains whenever Client effects group is enabled at start,
+            // so switching inner upscaler mode LIVE never reallocates swapchains.
             native_view_resolution
         } else {
             alvr_graphics::compute_target_view_resolution(config.view_resolution, &config.upscaling)
@@ -206,7 +204,7 @@ impl StreamContext {
             // TODO: Find a driver heuristic for the limited range bug instead?
             core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr,
             config.encoding_gamma,
-            if client_upscaler_enabled {
+            if client_effects_enabled_at_start {
                 // Handled per-frame via post params uniform (no compile-time override).
                 None
             } else {
@@ -350,6 +348,9 @@ impl StreamContext {
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
+        if let Some(client_effects) = config.client_effects_live() {
+            self.config.client_effects = client_effects;
+        }
     }
 
     fn current_post_params(&self) -> PostProcessParams {

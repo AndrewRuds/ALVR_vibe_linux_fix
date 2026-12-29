@@ -36,7 +36,7 @@ Built on branch `fix/linux-4gb-tuning` for `alvr/client_openxr` (package `alvr.c
 - Stock SGSR (`upscaling`) only enlarged the OpenXR swapchain by `upscale_factor` (1.5x) without lowering server encode resolution, and used Qualcomm's `textureGather` swizzle port (fragile across drivers).
 
 ### What this client patch does
-1. **New `Video → Client effects (upscaler + film grain)` group** (Switch, off by default, `steamvr-restart` flag so dashboard groups restart cleanly). Everything runs inside ALVR's own `StreamRenderer` fragment shader on the headset GPU — no OpenXR extension dependency:
+1. **New `Video → Client effects (upscaler + film grain)` group** (Switch, off by default, **`real-time` flag — all toggles/sliders update live within ~0.25 s without restarting SteamVR or reconnecting**). Delivered via `RealTimeConfig.ext_str` JSON extension (`{"client_effects": ...}`), keeping `bincode` `RealTimeConfig` layout unchanged. Server `real_time_update_thread` compares `RealTimeConfig` every 250 ms (lowered from 1 s so sliders feel immediate) and pushes changes; client `update_real_time_config` updates `self.config.client_effects` and uniforms are written every frame. OpenXR swapchains are allocated at native recommended size whenever the group is enabled at stream start so switching `upscaler` Off/SGSR/CAS/FSR1 live never reallocates swapchains. Everything runs inside ALVR's own `StreamRenderer` fragment shader on the headset GPU — no OpenXR extension dependency:
    - **Client upscaler** button group:
      - `Off` (normal bilinear sample)
      - `FSR 1 (sharpest)` is also available (full-RGB AMD FSR1 EASU, sharpest mode).
